@@ -390,12 +390,10 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script>
-/* Patch 8: remote light control owner. The user name "Nandana" signs in as
-   the Firebase Authentication account below (created in the Firebase console).
-   The password is never stored in this page or in the firmware. */
-window.SOLARPULSE_CONTROL_USERNAME = "Nandana";
+/* Remote light control: a typed user name signs in as <name>@<domain> in
+   Firebase Authentication. No user name or password is stored in this page;
+   the database rules decide which account may send commands. */
 window.SOLARPULSE_CONTROL_DOMAIN = "solar-pulse-8ba33.firebaseapp.com";
-window.SOLARPULSE_CONTROL_OWNER_EMAIL = "nandana@solar-pulse-8ba33.firebaseapp.com";
 </script>
 <script>
 /* ============================================================
@@ -2185,10 +2183,10 @@ new MutationObserver(() => {
 (() => {
   "use strict";
   const $ = id => document.getElementById(id);
-  const owner = (window.SOLARPULSE_CONTROL_OWNER_EMAIL || "").trim().toLowerCase();
+  const owner = "rules";
   const loginEmail = name => { const n = (name || "").trim().toLowerCase();
     return n.includes("@") ? n : `${n}@${window.SOLARPULSE_CONTROL_DOMAIN || ""}`; };
-  const isOwner = u => !!(u && owner && (u.email || "").toLowerCase() === owner);
+  const isOwner = u => !!u;   // the database rules reject any other account
   let user = null, pending = null, latest = null, fresh = false, serverOffset = 0;
   const auth = firebase.auth();
   db.ref(".info/serverTimeOffset").on("value", snap => { serverOffset = Number(snap.val()) || 0; });
@@ -2225,7 +2223,7 @@ new MutationObserver(() => {
     $("house-verify-email").hidden = true;
     $("house-account").textContent = !user ? "Sign in to control your house remotely." : !owner
       ? "Setup required: the owner account is not configured in this page."
-      : allowed ? `Signed in as ${window.SOLARPULSE_CONTROL_USERNAME || "owner"} · light control allowed`
+      : allowed ? "Signed in · light control available"
       : "This account is not allowed to control the lights.";
     if (pending && data.houseCmdId === pending.id) {
       status(data.houseCmdStatus === "applied" ? "Controller confirmed your command." : `Controller: ${data.houseCmdStatus || "command rejected"}`, data.houseCmdStatus === "applied" ? "ok" : "error");
@@ -2254,7 +2252,7 @@ new MutationObserver(() => {
   });
   const dialog = $("house-login-dialog");
   $("house-sign-in").addEventListener("click", () => {
-    $("house-login-email").value = window.SOLARPULSE_CONTROL_USERNAME || "";
+    $("house-login-email").value = "";
     $("house-login-error").textContent = "";
     dialog.showModal();
   });
