@@ -39,7 +39,7 @@
 
   <div class="top-right">
     <div class="pills" id="pills">
-      <span class="pill" id="pill-esp"><i></i>Monitor</span>
+      <span class="pill" id="pill-esp"><i></i>Device</span>
       <span class="pill" id="pill-bms"><i></i>BMS link</span>
       <span class="pill" id="pill-pv"><i></i>PV</span>
       <span class="pill" id="pill-load"><i></i>Inverter</span>
@@ -56,7 +56,7 @@
 </header>
 
 <div class="offline-banner hidden" id="offline-banner">
-  Monitor offline · showing last saved data from <span id="last-seen-banner">--</span>
+  Device offline · showing last saved data from <span id="last-seen-banner">--</span>
 </div>
 
 <!-- PART D · 23:00 low-pack alarm. Display only; it never touches
@@ -376,8 +376,8 @@
   <form id="house-login-form">
     <h2 id="house-login-title">Welcome home</h2>
     <p>Sign in to manage your house output. Your password is checked by Firebase.</p>
-    <label for="house-login-email">Email address</label>
-    <input id="house-login-email" type="email" autocomplete="username" required maxlength="254">
+    <label for="house-login-email">Username</label>
+    <input id="house-login-email" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="64">
     <label for="house-login-password">Password</label>
     <input id="house-login-password" type="password" autocomplete="current-password" required>
     <p id="house-login-error" role="status" aria-live="polite"></p>
@@ -390,7 +390,10 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script>
-window.SOLARPULSE_CONTROL_OWNER_EMAIL = ""; // Configure your approved email after setting owner-only Firebase rules; never put a password here.
+/* Remote light control: a typed user name signs in as <name>@<domain> in
+   Firebase Authentication. No user name or password is stored in this page;
+   the database rules decide which account may send commands. */
+window.SOLARPULSE_CONTROL_DOMAIN = "solar-pulse-8ba33.firebaseapp.com";
 </script>
 <script>
 /* ============================================================
@@ -583,7 +586,7 @@ function render() {
   $("last-seen").textContent = seenTxt + (fresh ? " (live)" : "");
   $("last-seen-banner").textContent = seenTxt;
 
-  setPill("pill-esp", fresh ? "on" : "warn", fresh ? "Monitor online" : "Monitor offline");
+  setPill("pill-esp", fresh ? "on" : "warn", fresh ? "Device online" : "Device offline");
   setPill("pill-bms", fresh && live.bmsLink ? "on" : "warn",
           live.bmsLink ? "BMS linked" : "BMS lost");
 
@@ -2180,7 +2183,10 @@ new MutationObserver(() => {
 (() => {
   "use strict";
   const $ = id => document.getElementById(id);
-  const owner = (window.SOLARPULSE_CONTROL_OWNER_EMAIL || "").trim().toLowerCase();
+  const owner = "rules";
+  const loginEmail = name => { const n = (name || "").trim().toLowerCase();
+    return n.includes("@") ? n : `${n}@${window.SOLARPULSE_CONTROL_DOMAIN || ""}`; };
+  const isOwner = u => !!u;   // the database rules reject any other account
   let user = null, pending = null, latest = null, fresh = false, serverOffset = 0;
   const auth = firebase.auth();
   db.ref(".info/serverTimeOffset").on("value", snap => { serverOffset = Number(snap.val()) || 0; });
@@ -2201,24 +2207,24 @@ new MutationObserver(() => {
     $("house-travel-badge").classList.toggle("active", travel);
     $("house-travel-panel").hidden = !travel;
     $("house-normal-note").hidden = travel;
-    $("house-output").textContent = !isFresh ? "Unknown · monitor offline" : data.light ? "House output ON" : "House output OFF";
+    $("house-output").textContent = !isFresh ? "Unknown · device offline" : data.light ? "House output ON" : "House output OFF";
     $("house-output").classList.toggle("is-on", isFresh && !!data.light);
     $("house-schedule").textContent = `${data.lightOn || "--:--"} – ${data.lightOff || "--:--"} · Sri Lanka time`;
     const mode = data.travelOverride === "on" ? 1 : data.travelOverride === "off" ? 2 : 0;
     $("house-mode").textContent = data.loadCut ? "Battery protection has disconnected the house output" : modeNames[mode];
     const supported = data.controlVersion === 1 && !!data.travelSession;
-    const allowed = !!(user && owner && (user.email || "").toLowerCase() === owner && user.emailVerified);
+    const allowed = isOwner(user);
     document.querySelectorAll("[data-house-mode]").forEach(button => {
       button.disabled = !travel || !fresh || !supported || !allowed || !!pending || !!data.loadCut;
       button.setAttribute("aria-pressed", String(+button.dataset.houseMode === mode));
     });
     $("house-sign-in").hidden = !!user;
     $("house-sign-out").hidden = !user;
-    $("house-verify-email").hidden = !user || !!user.emailVerified;
+    $("house-verify-email").hidden = true;
     $("house-account").textContent = !user ? "Sign in to control your house remotely." : !owner
-      ? "Setup required: add your owner email to control-settings.js and Firebase rules. No UID is needed."
-      : !user.emailVerified ? "Verify your email, then sign out and sign in again to enable control."
-      : allowed ? "Owner connected · command access approved" : "This email is not the configured owner.";
+      ? "Setup required: the owner account is not configured in this page."
+      : allowed ? "Signed in · light control available"
+      : "This account is not allowed to control the lights.";
     if (pending && data.houseCmdId === pending.id) {
       status(data.houseCmdStatus === "applied" ? "Controller confirmed your command." : `Controller: ${data.houseCmdStatus || "command rejected"}`, data.houseCmdStatus === "applied" ? "ok" : "error");
       pending = null;
@@ -2233,7 +2239,7 @@ new MutationObserver(() => {
     }
     if (!pending) {
       if (!travel) status("Automatic travel control is inactive.", "", true);
-      else if (!isFresh) status("Monitor offline. Remote commands are unavailable.", "error", true);
+      else if (!isFresh) status("Device offline. Remote commands are unavailable.", "error", true);
       else if (!data.bmsLink) status("Battery telemetry unavailable. Remote commands are paused.", "error", true);
       else if (!supported) status("Install the matching firmware release to enable remote control.", "error", true);
       else if (systemNotice) status("Ready. Commands are confirmed by the controller.");
@@ -2246,7 +2252,7 @@ new MutationObserver(() => {
   });
   const dialog = $("house-login-dialog");
   $("house-sign-in").addEventListener("click", () => {
-    $("house-login-email").value = owner || "";
+    $("house-login-email").value = "";
     $("house-login-error").textContent = "";
     dialog.showModal();
   });
@@ -2258,10 +2264,10 @@ new MutationObserver(() => {
     $("house-login-error").textContent = "Signing in…";
     try {
       await auth.setPersistence(firebase.auth.Auth.Persistence.SESSION);
-      await auth.signInWithEmailAndPassword($("house-login-email").value.trim(), $("house-login-password").value);
+      await auth.signInWithEmailAndPassword(loginEmail($("house-login-email").value), $("house-login-password").value);
       dialog.close();
     } catch (error) {
-      $("house-login-error").textContent = `Could not sign in (${error.code || "connection error"}). Check your email and password.`;
+      $("house-login-error").textContent = `Could not sign in (${error.code || "connection error"}). Check your username and password.`;
     } finally { $("house-login-submit").disabled = false; }
   });
   $("house-verify-email").addEventListener("click", async () => {
@@ -2271,7 +2277,7 @@ new MutationObserver(() => {
   });
   $("house-sign-out").addEventListener("click", () => auth.signOut().catch(error => status(error.message, "error")));
   document.querySelectorAll("[data-house-mode]").forEach(button => button.addEventListener("click", async () => {
-    if (!latest || !latest.travel || !fresh || pending || !owner || !user || !user.emailVerified || (user.email || "").toLowerCase() !== owner || latest.loadCut) return;
+    if (!latest || !latest.travel || !fresh || pending || !isOwner(user) || latest.loadCut) return;
     const ref = db.ref("commands/house");
     const id = db.ref().push().key;
     pending = { id, deadline: Date.now() + 45000 };
