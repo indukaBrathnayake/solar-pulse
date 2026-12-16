@@ -204,10 +204,10 @@ struct EtaOut {
  * from config.h or the prototype will not compile. */
 enum OledScreen : uint8_t {
   OS_SOC = 0,       /* battery percentage, the dominant screen */
-  OS_SRC,           /* CEB / Pack                              */
   OS_WX,            /* weather, 06:00-14:00 only               */
   OS_ETA,           /* time to empty / time to full            */
   OS_TOM,           /* tomorrow's outlook, 18:00-23:59 only    */
+  OS_TRAVEL,        /* physical travel switch is active       */
   OS__COUNT
 };
 
@@ -230,7 +230,7 @@ enum BleState : uint8_t {
 /* Audible battery alarm. Used by buzzerSet() / buzzerTask(). */
 enum BuzzTone : uint8_t {
   BUZZ_SILENT = 0,  /* SoC healthy                                  */
-  BUZZ_WARN,        /* SoC <= SOC_BUZZER_WARN, shutdown approaching */
+  BUZZ_RESERVED = 1, /* Legacy warning mode number, retained for status compatibility. */
   BUZZ_ALARM,       /* SoC <= LOAD_CUT_SOC, load shed               */
   BUZZ_EMERG,       /* SoC <= SOC_EMERGENCY while ON PACK: the
                      * inverter is draining a nearly flat pack,
@@ -269,24 +269,24 @@ struct Note { uint16_t freq; uint16_t ms; };
 /* ------------------------------------------------------------
  *  1. NETWORK / CLOUD
  * ---------------------------------------------------------- */
-#define WIFI_SSID       "your wifi name"
-#define WIFI_PASS       "your wifi password"
+#define WIFI_SSID       "YOUR_2_4_GHZ_SSID"
+#define WIFI_PASS       "YOUR_WIFI_PASSWORD"
 
 /* JK BMS Bluetooth MAC, printed on the BMS label. */
 #define BMS_MAC         "A4:C1:38:08:19:21"
 
 /* Realtime Database host, no https:// and no trailing slash. */
-#define FIREBASE_HOST   "solar-pulse-8ba33-default-rtdb.asia-southeast1.firebasedatabase.app"
+#define FIREBASE_HOST   "YOUR_PROJECT-default-rtdb.firebaseio.com"
 /* Legacy database secret. Leave "" while the database is in test mode. */
 #define FIREBASE_AUTH   ""
 
-/* mDNS name -> http://solarpulse.local/ on the LAN. */
-#define MDNS_NAME       "solarpulse"
+/* Patch 8: standalone. No local web server, no mDNS, no PC relay, so
+ * MDNS_NAME, WEB_USER and WEB_PASS are gone. Remote light control in
+ * travel mode is done from the web app (Firebase Authentication). */
 
-/* Optional HTTP basic auth for the on-device web UI.
- * Leave the user empty to disable authentication.       */
-#define WEB_USER        ""
-#define WEB_PASS        ""
+/* PIR hold in travel mode. Patch 8: the local HTTP PIR endpoint went
+ * with the web server (its token was never set, so it was off). */
+#define PIR_LIGHT_HOLD_MS 120000UL
 
 /* ------------------------------------------------------------
  *  2. TIME
@@ -314,18 +314,13 @@ struct Note { uint16_t freq; uint16_t ms; };
 #define CONTROL_TICK_MS     250UL    /* relay + buzzer + energy tick    */
 #define DAILY_PUSH_MS     60000UL    /* /daily row refresh              */
 #define OFFLINE_LOG_MS    60000UL    /* flash log interval (see below)  */
-#define NVS_SAVE_MS      300000UL    /* counter save to NVS             */
-/* WiFi recovery. A brief blip should heal in seconds, but a real
- * outage (router down, power cut at the ISP) must not spin the
- * radio every 20 s for hours: that wastes power, floods the log
- * and steals 2.4 GHz airtime from the BMS link.
- *
- * So the retry interval BACKS OFF from WIFI_RETRY_MS to
- * WIFI_RETRY_MAX_MS (15 min, the requested recovery cadence) and
- * stays there until the link returns. Nothing blocks: netTask
- * keeps looping, and the controller never waits on WiFi at all. */
-#define WIFI_RETRY_MS     20000UL    /* first retry after a drop        */
-#define WIFI_RETRY_MAX_MS 900000UL   /* 15 min ceiling, sustained outage */
+#define NVS_SAVE_MS      300000UL    /* (Patch 8: unused, see COUNTER_SAVE_MS) */
+#define COUNTER_SAVE_MS   60000UL    /* restart-resume: changed counters to NVS */
+/* Give Arduino auto-reconnect and DHCP time before escalating. */
+#define WIFI_JOIN_GRACE_MS          8000UL
+#define WIFI_DHCP_GRACE_MS         15000UL
+#define WIFI_RECONNECT_INTERVAL_MS 60000UL /* cooldown after restarting the station */
+#define WIFI_HEALTH_CHECK_INTERVAL_MS 3600000UL /* periodic LAN check */
 #define UPLOAD_TRY_MS     10000UL    /* backlog upload attempt spacing  */
 
 /* Reopen the TLS session if it has been idle this long; Firebase
@@ -333,6 +328,66 @@ struct Note { uint16_t freq; uint16_t ms; };
 #define TLS_IDLE_MAX_MS   45000UL
 /* Below this free heap the persistent TLS session is torn down. */
 #define HEAP_TLS_FLOOR    50000UL
+
+/* ------------------------------------------------------------
+ *  3c. CLOUD PATH AND NETWORK SELF-HEALING  (Patch 7)
+ *
+ *  Cloud (Patch 8): the device is the ONLY Firebase writer, over one
+ *  reused TLS session in netTask. There is no other mode.
+ *
+ *  Wi-Fi repair ladder (NetSupervisor.h), times from the start of an
+ *  outage. An outage is: not associated, no address, or a ZOMBIE link
+ *  (associated with an address, but the gateway misses NET_ZOMBIE_FAILS
+ *  probes NET_GW_PROBE_MS apart). DNS / internet failures with a
+ *  healthy LAN are upstream faults: logged, never repaired.
+ *    step 1  soft reconnect at NET_STEP1_MS, every NET_STEP1_REPEAT_MS
+ *    step 2  station restart at NET_STEP2_MS, then after GAP1, GAP2,
+ *            GAP3, then every NET_STEP2_TAIL_MS
+ *    step 3  controlled reboot at NET_STEP3_MS, only through the safe
+ *            gate (on Pack, CEB and load coils off, nothing sounding,
+ *            >= AUTO_REBOOT_MIN_GAP_S apart, < AUTO_REBOOT_MAX_PER_DAY)
+ *
+ *  Retired by Patch 7 (kept above so older notes still make sense):
+ *  WIFI_JOIN_GRACE_MS, WIFI_DHCP_GRACE_MS, WIFI_HEALTH_CHECK_INTERVAL_MS
+ *  (the supervisor replaces them), QUEUE_MAX_BYTES and
+ *  QUEUE_COMPACT_BYTES (the queue store replaces them).
+ * ---------------------------------------------------------- */
+#define CLOUD_START_GRACE_MS       90000UL  /* no TLS before the BMS link, or this long  */
+#define HOUSE_COMMAND_POLL_MS       3000UL  /* travel mode: read /commands/house       */
+#define HOUSE_COMMAND_MAX_AGE_S        60   /* older web commands are refused          */
+#define UPLOAD_FAST_MS              2000UL  /* backlog pace while > 1 batch waits      */
+
+#define NET_GW_PROBE_MS            20000UL  /* gateway probe spacing                    */
+#define NET_ZOMBIE_FAILS                3   /* misses in a row -> zombie link           */
+#define NET_PROBE_TIMEOUT_MS         1000   /* per TCP probe                            */
+#define NET_UPSTREAM_PROBE_MS      60000UL  /* DNS + TCP 1.1.1.1:443, information only  */
+#define NET_UNVERIFIED_GRACE_MS    60000UL  /* router that never answers probes         */
+#define NET_VERIFY_HOLD_MS        120000UL  /* no repair while a new link is proven    */
+#define NET_JOIN_TIMEOUT_MS        20000UL  /* a join with no result is over            */
+#define NET_STEP1_MS               30000UL
+#define NET_STEP1_REPEAT_MS        30000UL
+#define NET_STEP2_MS              180000UL
+#define NET_STEP2_GAP1_MS         180000UL
+#define NET_STEP2_GAP2_MS         300000UL
+#define NET_STEP2_GAP3_MS         600000UL
+#define NET_STEP2_TAIL_MS         600000UL
+#define NET_STEP3_MS             1200000UL
+#define AUTO_REBOOT_MIN_GAP_S        3600
+#define AUTO_REBOOT_MAX_PER_DAY         3
+
+/* Heap guard: the largest free block under HEAP_GUARD_BLOCK for
+ * HEAP_GUARD_MS asks for a gated HEAP_GUARD reboot.                */
+#define HEAP_GUARD_BLOCK            8192UL  /* Patch 8: the open TLS session keeps ~12 kB as the largest block; 24 kB would reboot-loop */
+#define HEAP_GUARD_MS             600000UL
+
+/* netTask stack. /live "stkNet" reports its high-water mark (bytes
+ * never used). If it stays under 1536 after a few days, use 12288. */
+#define NET_TASK_STACK              8192
+
+/* Patch 8: the local API and its rate limits are gone.            */
+#define LOOP_FS_WAIT_MS                5    /* loopTask: defer rather than wait   */
+#define LIVE_SNAPSHOT_MS            1000UL  /* /live snapshot rebuilt this often */
+
 
 /* ------------------------------------------------------------
  *  3b. BLE LINK SUPERVISION
@@ -394,6 +449,24 @@ struct Note { uint16_t freq; uint16_t ms; };
 #define QUEUE_BATCH          20      /* samples per bulk upload request */
 #define QUEUE_MAX_BYTES   300000UL   /* hard cap; oldest dropped beyond */
 #define QUEUE_COMPACT_BYTES 32768UL  /* rewrite file once this much is sent */
+
+/* Patch 7 queue store (QueueStore.h). Files under /q:
+ *   NNNNNNNN.jsonl segments of at most QUEUE_SEG_BYTES
+ *   NNNNNNNN.ds    a segment thinned to 1 sample in QUEUE_KEEP_EVERY
+ *   head, journal  the first unsent line, and one in-flight operation
+ * Over QUEUE_BUDGET_BYTES (block-rounded) the OLDEST half is thinned
+ * first; only when all of it is already thinned is the oldest segment
+ * dropped. The legacy /queue.jsonl is drained first and moved into /q
+ * from its end when space is needed. Poison lines go to QUEUE_BAD_FILE.
+ * Budget derivation (896 kB partition, 20% headroom): REPORT.md part A. */
+#define QUEUE_BAD_FILE       "/queue.bad"
+#define QUEUE_SEG_BYTES       16384UL
+#define QUEUE_BUDGET_BYTES   262144UL   /* 64 blocks of 4 kB, see REPORT.md A  */
+#define QUEUE_FS_RESERVE_BYTES 49152UL  /* free-space floor; below it, thin    */
+#define QUEUE_BAD_MAX_BYTES   32768UL   /* then rotated to /queue.bad.1        */
+#define QUEUE_KEEP_EVERY          5
+#define QUEUE_SEQ_NVS_MS     600000UL   /* sequence floor to NVS at most this often */
+#define QUEUE_JAM_MS         600000UL   /* relay polling, head not moving: log it */
 
 #define LOCAL_HISTORY_DAYS   3       /* per-minute CSVs kept on flash   */
 #define DAILY_LOG_DAYS     400       /* daily totals kept (>12 months)  */
@@ -484,9 +557,8 @@ struct Note { uint16_t freq; uint16_t ms; };
 #define RELAY_SOLAR_PIN     -1       /* no separate solar relay in v5   */
 #define RELAY_LOAD_PIN      27       /* switched load circuit, -1 = none */
 
-/* Most blue relay boards are ACTIVE LOW: the coil pulls in when
- * the input is driven to 0 V. Set to 0 for active-high boards.
- * Getting this wrong inverts solar and CEB. */
+/* This relay module energises when its ESP32 input is driven HIGH.
+ * Set to 1 only for modules that energise on LOW. */
 /* ------------------------------------------------------------
  *  PART A. TWO SEPARATE FACTS, AND THE BUG THAT CAME FROM
  *  CONFLATING THEM.
@@ -494,7 +566,7 @@ struct Note { uint16_t freq; uint16_t ms; };
  *  (1) COIL DRIVE SENSE -- a property of the relay MODULE and its
  *      trigger-level jumper. Both relays sit on the same module, so
  *      one setting covers both. RELAY_ACTIVE_LOW says a LOW on the
- *      GPIO energises the coil.
+ *      GPIO energises the coil. This installation uses active-HIGH.
  *
  *  (2) CONTACT ARRANGEMENT -- a property of how each relay is WIRED
  *      into the AC side, and it differs between the two:
@@ -517,7 +589,7 @@ struct Note { uint16_t freq; uint16_t ms; };
  *  setSourceRelays() are now the only things that convert a desired
  *  CONTACT state into a coil command.
  * ---------------------------------------------------------- */
-#define RELAY_ACTIVE_LOW    1        /* LOW on the GPIO energises       */
+#define RELAY_ACTIVE_LOW    0        /* HIGH on the GPIO energises      */
 #define CEB_RELAY_ENERGISE_TO_CONNECT 1  /* NO  contact                 */
 #define LOAD_RELAY_ENERGISE_TO_CUT    1  /* NC  contact                 */
 
@@ -612,20 +684,11 @@ struct Note { uint16_t freq; uint16_t ms; };
 
 
 /* ------------------------------------------------------------
- *  8b. LOAD PROTECTION + AUDIBLE WARNING
+ *  8b. EMERGENCY ALARM HYSTERESIS
  *
- *  Two thresholds, deliberately 3 points apart so the buzzer is a
- *  warning and not just an accompaniment to the shutdown:
- *
- *    SoC >  38   silent
- *    SoC <= 38   warning melody every BUZZER_WARN_PERIOD_MS
- *    SoC <= 35   load relay OPENS, urgent alarm continues
- *
- *  Recovery uses SOC_ALARM_HYST so a pack hovering on a threshold
- *  cannot chatter the relay or stutter the buzzer.
+ *  The night warning is configured separately in section 8r.
  * ---------------------------------------------------------- */
-#define SOC_BUZZER_WARN     38   /* start warning the user here        */
-#define SOC_ALARM_HYST       2   /* SoC must rise this much to clear   */
+#define SOC_ALARM_HYST       2   /* Emergency clear margin in SoC points */
 
 /* ------------------------------------------------------------
  *  8c. PASSIVE BUZZER
@@ -639,12 +702,15 @@ struct Note { uint16_t freq; uint16_t ms; };
  *  See WIRING.md.
  * ---------------------------------------------------------- */
 #define BUZZER_PIN          33   /* passive buzzer signal pin, -1 = none */
-#define BUZZER_LEDC_CH       0   /* LEDC channel reserved for the buzzer */
 #define BUZZER_LEDC_RES      8   /* duty resolution in bits              */
 #define BUZZER_DUTY        128   /* 50% of 8-bit -> loudest square wave  */
 
-#define BUZZER_WARN_PERIOD_MS   20000UL /* gap between warning melodies */
 #define BUZZER_ALARM_PERIOD_MS   5000UL /* gap between alarm melodies   */
+#define BUZZER_DISCHARGE_MIN_W     5.0f  /* Minimum signed discharge magnitude for protection sounds */
+
+#define FULL_BATTERY_CELEBRATION_MS   180000UL /* total celebration window */
+#define FULL_BATTERY_MELODY_REPEAT_MS  12000UL /* between melody starts   */
+#define FULL_BATTERY_REARM_SOC            98   /* rearm strictly below %  */
 
 
 /* ------------------------------------------------------------
@@ -1010,8 +1076,8 @@ struct Note { uint16_t freq; uint16_t ms; };
  *  point the discretionary load has to go. It applies in BOTH
  *  modes and overrides the travel schedule and any manual choice.
  * ---------------------------------------------------------- */
-#define LOAD_CUT_SOC           10     /* energise the coil, cut the load */
-#define LOAD_CUT_HYST           5     /* ... restore above 15%           */
+#define LOAD_CUT_SOC           5     /* energise the coil, cut the load */
+#define LOAD_CUT_HYST           5     /* Restore at LOAD_CUT_SOC + 5 points */
 
 /* Travel mode. The schedule needs only the RTC -- no WiFi, no
  * Firebase, no forecast -- because the whole point is that it keeps
@@ -1200,7 +1266,7 @@ struct Note { uint16_t freq; uint16_t ms; };
  *  switch the inverter off and save what is left -- so the alarm
  *  says exactly that and then gets out of the way.
  *
- *  Deliberately distinct from the 10% emergency: that one is a
+ *  Deliberately distinct from the emergency siren: that one is a
  *  two-tone siren, this is a short triple chirp on a 10-minute
  *  repeat. Nobody should have to guess which is which.
  * ---------------------------------------------------------- */
@@ -1262,7 +1328,7 @@ struct Note { uint16_t freq; uint16_t ms; };
  *  house would be a false alarm and would train people to ignore
  *  it. The pattern is deliberately unlike the warning chime.
  * ---------------------------------------------------------- */
-#define SOC_EMERGENCY          10     /* critical SoC while on the pack   */
+#define SOC_EMERGENCY          5     /* critical SoC while on the pack   */
 #define BUZZER_EMERG_PERIOD_MS 3000UL /* gap between emergency bursts     */
 
 /* ------------------------------------------------------------
@@ -1270,29 +1336,10 @@ struct Note { uint16_t freq; uint16_t ms; };
  *
  *  THE PANEL IS DIVIDED ONCE, AT COMPILE TIME.
  *
- *    +--------------------------------------+
- *    |                            |         |  y 0
- *    |                            |         |
- *    |          8 8 %             |  ARROW  |  TOP AREA
- *    |                            |  LANE   |  x 0..109
- *    |                            |         |  y 0..49
- *    |____________                |         |  rule y=51, 44 px
- *    |   124 W                    |         |  POWER ROW y 52..63
- *    +--------------------------------------+  y 63
- *
- *  v2 removed the chrome. There is NO outer border, NO boxed
- *  rectangle around the power row and NO vertical divider beside
- *  the arrow lane -- the earlier version drew all three, and the
- *  frame took roughly a fifth of the glass away from the number
- *  people actually read across a room. What is left is a short
- *  44 px rule under the top area and nothing else.
- *
- *  The lane is RESERVED, not drawn: nothing is ever written into
- *  x >= OLED_C_X0, and no line marks its edge.
- *
- *  Top-area content centres inside OLED_A_W (110 px), NOT inside
- *  the full 128 -- centring on the panel would push every number
- *  visibly right of centre under the arrows.
+ *  Top content is centred in x 0..109 and uses y 0..49.
+ *  The horizontal rule at y 51 meets the full-height divider at x 111.
+ *  The W/A row (y 52..63) has two 55 px fields split at x 55.
+ *  The arrow lane occupies x 112..127 for the full panel height.
  *
  *  REDRAW RATE. OLED_FRAME_MS is 50 ms (20 fps) because the arrow
  *  has to look like it is moving. The full 1 kB buffer at
@@ -1309,27 +1356,21 @@ struct Note { uint16_t freq; uint16_t ms; };
 #define OLED_A_Y0               0
 #define OLED_A_Y1              49
 
-/* The one remaining rule: short, under the top area only. */
+/* Main divider and horizontal rule. The two lines share a pixel. */
+#define OLED_LANE_DIVIDER_X    (OLED_C_X0 - 1)
 #define OLED_RULE_Y            51
-#define OLED_RULE_W            44
+#define OLED_RULE_W            (OLED_LANE_DIVIDER_X - OLED_A_X0 + 1)
 
-/* Power row. Wattage only -- no label. The arrow already says
- * which way the energy is going, so "LOAD"/"PV" was repeating in
- * words what the lane says in pictures. */
+/* Independently centred, equally wide power and current fields. */
 #define OLED_B_Y0              52
 #define OLED_B_Y1              63
 #define OLED_B_BASELINE        62
-#define OLED_B_X                2     /* left aligned               */
-/* PART F. A short vertical rule between the watts and the amps,
- * with OLED_B_SEP_PAD of clear space each side. The two values are
- * measured at runtime and the total is asserted against OLED_A_W,
- * so nothing can grow into the arrow lane. */
+#define OLED_B_SEP_X           ((OLED_A_X0 + OLED_LANE_DIVIDER_X) / 2)
 #define OLED_B_SEP_H            8     /* rule height, px            */
-#define OLED_B_SEP_PAD          4     /* clear space each side      */
-#define OLED_B_IDLE_A        0.2f     /* |A| below this reads as 0  */
+#define OLED_B_IDLE_A        0.2f     /* |A| below this reads as 0   */
 #define OLED_IDLE_W           5.0f    /* |W| below this reads as 0   */
 
-/* Arrow lane. Reserved x 112..127, full height, no divider drawn.
+/* Arrow lane. Reserved x 112..127, full height.
  * Animation is unchanged from v1: two arrows half a period apart,
  * 3 px per frame, wrapping modulo 64, so one is always fully in
  * view and the flow never appears to stop. */
@@ -1356,10 +1397,9 @@ struct Note { uint16_t freq; uint16_t ms; };
 #define OLED_SOC_BASELINE      44
 #define OLED_SOC_GAP            3     /* digits -> percent sign      */
 
-/* Screen schedule. UNCHANGED from v6/v7: SoC dominates, the source
- * word is a glance, the weather screen only runs in the morning. */
+/* Screen schedule. SoC dominates; weather and outlook are time-limited. */
 #define OLED_SOC_MS         10000UL
-#define OLED_SRC_MS          2000UL
+#define OLED_TRAVEL_MS       4000UL   /* travel status              */
 #define OLED_WX_MS           4000UL
 #define OLED_WX_START_HOUR      6     /* weather screen active from */
 #define OLED_WX_END_HOUR       14     /* ... until (exclusive)      */
@@ -1570,9 +1610,6 @@ struct Note { uint16_t freq; uint16_t ms; };
 #if (RELAY_LOAD_PIN >= 0) && ((RELAY_LOAD_PIN == RELAY_UTILITY_PIN) || (RELAY_LOAD_PIN == RELAY_SOLAR_PIN))
   #error "RELAY_LOAD_PIN collides with a source relay."
 #endif
-#if LOAD_CUT_SOC >= SOC_BUZZER_WARN
-  #error "SOC_BUZZER_WARN must sit above LOAD_CUT_SOC or the buzzer never warns before the load is shed."
-#endif
 
 /* ---- v5 additions ---- */
 
@@ -1596,7 +1633,7 @@ struct Note { uint16_t freq; uint16_t ms; };
  * anyway, so the shed bought nothing.
  *
  * What replaces it is LOAD_CUT_SOC (section 8u): a single deep
- * emergency trip at 10%, for the case where CEB is already on but
+ * configured emergency trip, for the case where CEB is already on but
  * the utility ITSELF is absent -- a brownout or an outage -- so the
  * pack is carrying everything and the load genuinely must go.
  */
@@ -1659,24 +1696,30 @@ struct Note { uint16_t freq; uint16_t ms; };
 #if SOC_CEB_ON + SOC_ENGAGE_HYST >= SOC_CEB_OFF
   #error "The engage Schmitt band overlaps SOC_CEB_OFF; engage and release hysteresis would interact."
 #endif
-/* The region map must tile the panel without overlapping. */
-#if OLED_A_X1 >= OLED_C_X0
-  #error "The top area overlaps the reserved arrow lane."
+/* Check display bounds and keep the dividers clear of content. */
+#if OLED_A_X0 < 0 || OLED_A_X1 >= OLED_LANE_DIVIDER_X || OLED_LANE_DIVIDER_X >= OLED_C_X0
+  #error "The main area, divider and arrow lane must be separate."
 #endif
-#if OLED_C_X1 >= OLED_WIDTH || OLED_B_Y1 >= OLED_HEIGHT
+#if OLED_C_X0 > OLED_C_X1 || OLED_C_X1 >= OLED_WIDTH || OLED_B_Y1 >= OLED_HEIGHT
   #error "The region map runs off the panel."
 #endif
-#if OLED_A_Y1 >= OLED_RULE_Y || OLED_RULE_Y >= OLED_B_Y0
-  #error "The top area, the rule and the power row must not overlap."
+#if OLED_A_Y0 < 0 || OLED_A_Y0 > OLED_A_Y1 || OLED_A_Y1 >= OLED_RULE_Y || OLED_RULE_Y + 1 != OLED_B_Y0
+  #error "The horizontal rule must sit below the top area and immediately above the power row."
 #endif
-#if OLED_RULE_W > OLED_A_W
-  #error "The rule is wider than the area it sits under."
+#if OLED_A_X0 + OLED_RULE_W - 1 != OLED_LANE_DIVIDER_X
+  #error "The horizontal rule must meet the arrow divider."
+#endif
+#if OLED_B_SEP_X <= OLED_A_X0 || OLED_B_SEP_X - OLED_A_X0 != OLED_LANE_DIVIDER_X - OLED_B_SEP_X - 1
+  #error "The power row must have two equally wide fields."
+#endif
+#if OLED_B_SEP_H < 1 || OLED_B_BASELINE - OLED_B_SEP_H + 1 < OLED_B_Y0 || OLED_B_BASELINE > OLED_B_Y1
+  #error "The power row separator must fit below the horizontal rule."
 #endif
 #if OLED_A_W != (OLED_A_X1 - OLED_A_X0 + 1)
   #error "OLED_A_W does not match OLED_A_X0..OLED_A_X1."
 #endif
-#if OLED_SOC_BASELINE > OLED_A_Y1
-  #error "The SoC baseline sits below the top area."
+#if OLED_SOC_BASELINE < OLED_A_Y0 || OLED_SOC_BASELINE > OLED_A_Y1
+  #error "The SoC baseline must fit in the top area."
 #endif
 #if LOAD_CUT_SOC + LOAD_CUT_HYST > 100
   #error "The load cut can never release."

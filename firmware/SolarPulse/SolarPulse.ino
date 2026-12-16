@@ -62,8 +62,8 @@
  *  ------------------------------------------------------------
  *   - 3 s dashboard latency: netTask keeps one TLS session open
  *     and reuses it instead of handshaking on every push.
- *   - Passive buzzer: warns at SOC_BUZZER_WARN, load relay opens
- *     at LOAD_CUT_SOC. Non-blocking, LEDC hardware tone.
+ *   - Passive buzzer: night and protection melodies use LEDC.
+ *     The load relay opens at LOAD_CUT_SOC.
  *   - Relays are single pole / LIVE only; the neutral relays are
  *     gone and the interlock is now safety critical.
  *   - Task watchdog on all three tasks.
@@ -91,31 +91,67 @@
  *     of airtime and the BMS stops delivering frames.
  *   - The web server starts only after the BMS link is up.
  *
+ *  ------------------------------------------------------------
+ *  PATCH 7: CLOUD PATH REPAIR, NETWORK SELF-HEALING, ROBUSTNESS
+ *  ------------------------------------------------------------
+ *   - Offline queue rebuilt (QueueStore.h): segments + head file +
+ *     journal, sequence number per record, poison quarantine to
+ *     /queue.bad, downsampling instead of blind drops, every
+ *     multi-step file operation on netTask in 4 kB steps.
+ *   - Wi-Fi owned by NetSupervisor.h: zombie-link detection by
+ *     gateway probe, a soft-reconnect / station-restart / gated
+ *     reboot ladder, upstream faults never trigger a repair.
+ *   - RebootGate.h: an automatic reboot only on Pack with both
+ *     coils de-energised, nothing sounding, >= 60 min apart, < 3/day.
+ *   - Web API: Basic auth mandatory, control endpoints POST-only
+ *     with a custom header, rate limits, no flash I/O or big
+ *     buffers on the async_tcp task, /api/netlog event ring.
+ *  No relay, CEB, load, travel, buzzer, OLED, energy or prediction
+ *  behaviour changed. See REPORT.md.
+ *
+ *  ------------------------------------------------------------
+ *  PATCH 8: STANDALONE
+ *  ------------------------------------------------------------
+ *   - No PC, no relay, no local web server, no mDNS. The board writes
+ *     Firebase itself over ONE reused TLS session in netTask:
+ *     live > web light command > backlog > day totals > forecast.
+ *   - Remote light control in TRAVEL MODE ONLY (HouseCmd.h): the
+ *     signed-in owner writes /commands/house; the device validates
+ *     session, expiry and battery state, and the override ends at the
+ *     next scheduled lights event. Low-battery cut still beats it.
+ *   - Restart-resume: counters to NVS every minute (changed keys only),
+ *     web override, session and last command id in NVS, queue on flash.
+ *   - The per-minute /h CSV copy (read only by the old web API) is off.
+ *  Wording in the Patch 7 notes above that mentions the web API or
+ *  the relay describes history, not this build.
+ *
  *  Board    : ESP32 Dev Module
  *  Partition: Huge APP (3MB No OTA/1MB SPIFFS)
- *  Core     : esp32 by Espressif 2.0.17
- *  Libraries: NimBLE-Arduino 1.4.x
- *             ESP Async WebServer (me-no-dev)
- *             AsyncTCP (me-no-dev)
+ *  Core     : esp32 by Espressif 3.3.12 (ESP-IDF 5.5) -- see BUILD.md
+ *  Libraries: NimBLE-Arduino 2.6.0, U8g2 2.36.19
+ *             (Patch 8 no longer needs ESP Async WebServer / Async TCP)
  *
  *  Protocol offsets follow syssi/esphome-jk-bms (JK02_32S). [1]
  * ============================================================
  */
 
 #include <Arduino.h>
+#include <atomic>
 #include <WiFi.h>
+#include <WiFiClient.h>
+#include <esp_wifi.h>
+#include <esp_sntp.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
-#include <ESPmDNS.h>
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <NimBLEDevice.h>
-#include <ESPAsyncWebServer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <esp_task_wdt.h>
+#include <driver/gpio.h>
 #include <esp_system.h>        // esp_reset_reason()
-// Core dump to flash is ENABLED in arduino-esp32 2.0.17 and the
+// Core dump to flash is ENABLED in arduino-esp32 3.3.x and the
 // huge_app partition table already carries a 64 kB coredump
 // partition, so a panic is being written to flash whether or not
 // anyone reads it. Reading it is what patch 5 adds.
@@ -134,7 +170,48 @@
 // only mode in which the arrow lane can be redrawn atomically.
 #include <U8g2lib.h>
 #include <time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <lwip/sockets.h>
+#include <esp_arduino_version.h>
 #include "config.h"
+#include "NetSupervisor.h"
+#include "RebootGate.h"
+#include "QueueStore.h"
+#include "SpTypes.h"
+#include "HouseCmd.h"
+
+// Pinned build: see BUILD.md. The 2.x core lacks WiFi.STA, ledcAttach()
+// and the esp_task_wdt_config_t API this file uses.
+static_assert(ESP_ARDUINO_VERSION_MAJOR >= 3,
+              "SolarPulse needs the esp32 Arduino core 3.x (built and pinned on 3.3.12, see BUILD.md)");
+// Patch 8: standalone. The device itself is the only Firebase writer;
+// there is no local web server, no mDNS and no PC relay any more.
+static_assert(sizeof(FIREBASE_HOST) > 8, "config.h: FIREBASE_HOST is required (the device writes Firebase itself)");
+
+// Patch 8 timings (override in config.h if ever needed).
+#ifndef CLOUD_START_GRACE_MS        // no TLS before the BMS link is up, or this long
+#define CLOUD_START_GRACE_MS 90000UL
+#endif
+#ifndef HOUSE_COMMAND_POLL_MS       // travel mode only: how often /commands/house is read
+#define HOUSE_COMMAND_POLL_MS 3000UL
+#endif
+#ifndef HOUSE_COMMAND_MAX_AGE_S     // a web command older than this is refused
+#define HOUSE_COMMAND_MAX_AGE_S 60
+#endif
+#ifndef UPLOAD_FAST_MS              // backlog upload pace while more than a batch waits
+#define UPLOAD_FAST_MS 2000UL
+#endif
+#ifndef COUNTER_SAVE_MS             // restart-resume: counters to NVS (changed values only)
+#define COUNTER_SAVE_MS 60000UL
+#endif
+static_assert(QUEUE_BATCH >= 1 && QUEUE_BATCH <= sp::QB_MAX_LINES, "QUEUE_BATCH must be 1..32");
+
+enum NetworkCheck : uint8_t { NET_UNKNOWN, NET_UP, NET_DOWN };
+enum class WifiLinkState : uint8_t { Starting, Reconnecting, Dhcp, Up, Verifying, Zombie };
 
 // ============================================================
 //  SECTION 1 - SHARED DATA MODEL
@@ -151,6 +228,12 @@ static SemaphoreHandle_t fsLock  = nullptr;
 #define DATA_UNLOCK() do { if (dataMux) xSemaphoreGive(dataMux); } while (0)
 #define FS_LOCK()     do { if (fsLock)  xSemaphoreTake(fsLock,  portMAX_DELAY); } while (0)
 #define FS_UNLOCK()   do { if (fsLock)  xSemaphoreGive(fsLock);  } while (0)
+// Patch 7: bounded waits. loopTask uses LOOP_FS_WAIT_MS and defers the
+// work when the lock is busy; async handlers use API_FS_WAIT_MS and
+// answer 503. Only netTask may wait longer. Pair with FS_UNLOCK().
+static inline bool fsTryLock(uint32_t ms) {
+  return !fsLock || xSemaphoreTake(fsLock, pdMS_TO_TICKS(ms)) == pdTRUE;
+}
 
 // Atomic snapshot for readers. Copying 90-odd bytes under the mutex
 // is far cheaper than every consumer racing individual fields.
@@ -299,6 +382,14 @@ static uint8_t  panicBtN = 0;
 // buildLiveJson() publishes their stack watermarks and is defined
 // much earlier in the file.
 static TaskHandle_t hBle = nullptr, hNet = nullptr;
+// Stack high-water marks in bytes (lowest free stack ever), ble/net/loop.
+// Refreshed by diagTick(); read by /api/health.
+static uint16_t stkHwm[3] = {0, 0, 0};
+// This boot's reason as the reset ring records it: an esp_reset_reason()
+// value, or RESET_NET_RECOVERY / RESET_HEAP_GUARD for a gated reboot.
+#define RESET_NET_RECOVERY 100
+#define RESET_HEAP_GUARD   101
+static uint8_t bootReasonEx = 0;
 
 // Heap / stack trend. Reporting only; nothing here can move a relay.
 static uint32_t heapMinEver = 0xFFFFFFFF;
@@ -315,22 +406,34 @@ static bool     xferBurst = false;
 // A flag, not a delay -- neither task ever blocks on the other.
 static volatile bool bleBusy = false;
 
+// The reverse direction (Patch 7): netTask sets a deadline while a Wi-Fi
+// join is in flight and bleTask does not start a (re)connect before it.
+// A deadline rather than a flag, so a join that never reports back
+// cannot hold BLE off for longer than NET_JOIN_TIMEOUT_MS.
+static std::atomic<uint32_t> wifiJoinUntil{0};
+static inline bool wifiJoinActive(uint32_t now) {
+  const uint32_t u = wifiJoinUntil.load();
+  return u && (int32_t)(u - now) > 0;
+}
 
-static bool     travelMode  = false;
+
+static std::atomic<bool> travelMode{false};
+static portMUX_TYPE pirMux = portMUX_INITIALIZER_UNLOCKED;
+static bool     pirActive   = false;      // protected by pirMux
+static uint32_t pirMotionMs = 0;          // protected by pirMux
 static bool     lightOn     = false;      // switched load circuit state
-static LightMode lightMode  = LIGHT_AUTO; // web override, AUTO by default
+static LightMode lightMode  = LIGHT_AUTO; // AUTO (Patch 8: the local web override is gone)
 static LightMode lightModeBeforeTravel = LIGHT_AUTO;  // restored on exit
 static uint32_t travelSecToday = 0;       // travel-mode runtime today
 static uint32_t lightSecToday = 0;        // lights runtime today, seconds
 // PART D. The one automatic load trip. Latched with hysteresis so a
 // SoC sitting on the boundary cannot flick the lights.
 static bool     loadCut     = false;      // true = load shed at LOAD_CUT_SOC
-static bool     emergAlarm  = false;      // latched 10% + discharging
+static bool     emergAlarm  = false;      // latched at SOC_EMERGENCY while discharging
 // Night alarm (config.h 8r). DISPLAY AND BUZZER ONLY -- no part of
 // section 12 reads any of these.
-static bool     nightAlarm  = false;      // latched 23:00 low-pack warning
-static bool     nightAcked  = false;      // cleared from the dashboard
-static uint32_t nightNextMs = 0;          // next chirp
+static std::atomic<bool> nightAlarm{false};      // latched 23:00 low-pack warning
+static std::atomic<bool> nightAcked{false};      // cleared from the dashboard
 static int32_t  nightArmDay = 0;          // date the alarm last armed
 static BuzzTone buzzMode    = BUZZ_SILENT;
 static uint32_t utilitySecToday = 0;
@@ -338,10 +441,19 @@ static uint32_t utilitySecToday = 0;
 // ---- plumbing ----
 static Preferences prefs;
 static bool     fsOk = false;
-static uint32_t queuePos = 0;
 static int32_t  clockAdj = 0;
-static uint16_t bufferedLines = 0;
-static AsyncWebServer server(80);
+
+// ---- Patch 8: remote light control in travel mode (HouseCmd.h) ----
+// loopTask owns all of these (travelTask writes, buildLiveJson reads);
+// netTask only drops a parsed command into houseCmdQ.
+static QueueHandle_t houseCmdQ = nullptr;
+static char     travelSession[17] = "";   // NVS "hses"; new one on every switch edge
+static char     houseCmdId[21]    = "";   // NVS "hcid"; last command processed
+static char     houseCmdStatus[24] = "idle";  // NVS "hcst"
+static uint8_t  travelOverride    = 0;    // 0 schedule, 1 on, 2 off; NVS "hov"
+static int64_t  travelOverrideUntil = 0;  // epoch s; NVS "hou"
+static std::atomic<bool> livePushSoon{false};   // netTask: push /live early
+static uint32_t bootCount = 0;            // NVS "boots", shown in /live
 
 // ============================================================
 //  SECTION 2 - SMALL HELPERS
@@ -362,6 +474,29 @@ static uint8_t sumCrc(const uint8_t* d, uint16_t n) {
 time_t nowEpoch() { time_t t; time(&t); return t; }
 bool   timeReady() { return nowEpoch() > 1700000000L; }
 
+// Patch 7 (daily totals): the time zone used to be set only by
+// configTime() in onWifiUp(). Until Wi-Fi joined, every localtime()
+// was UTC, so a reboot between 00:00 and 05:30 local saw the date go
+// BACK one day and closed the day in progress early with near-zero
+// counters; the real row was then skipped as a duplicate at midnight.
+// Set the same TZ string configTime() builds (esp32-hal-time.c
+// setTimeZone(-TZ_OFFSET_SEC, 0)) before anything reads the clock.
+// configTime() later sets the identical string, so nothing else moves.
+static void tzApplyEarly() {
+  const long off = -(long)TZ_OFFSET_SEC;
+  char cst[24], cdt[24], tz[48];
+  if (off % 3600) {
+    snprintf(cst, sizeof(cst), "UTC%ld:%02u:%02u", off / 3600, (unsigned)abs((int)((off % 3600) / 60)), (unsigned)abs((int)(off % 60)));
+    snprintf(cdt, sizeof(cdt), "DST%ld:%02u:%02u", off / 3600, (unsigned)abs((int)((off % 3600) / 60)), (unsigned)abs((int)(off % 60)));
+  } else {
+    snprintf(cst, sizeof(cst), "UTC%ld", off / 3600);
+    snprintf(cdt, sizeof(cdt), "DST%ld", off / 3600);
+  }
+  snprintf(tz, sizeof(tz), "%s%s", cst, cdt);
+  setenv("TZ", tz, 1);
+  tzset();
+}
+
 // ---- boot diagnostics (config.h 8o) ------------------------------
 const char* resetReasonName(uint8_t r) {
   switch (r) {
@@ -375,6 +510,8 @@ const char* resetReasonName(uint8_t r) {
     case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
     case ESP_RST_BROWNOUT:  return "BROWNOUT";
     case ESP_RST_SDIO:      return "SDIO";
+    case RESET_NET_RECOVERY: return "NET_RECOVERY";   // Patch 7 gated reboot, Wi-Fi ladder step 3
+    case RESET_HEAP_GUARD:   return "HEAP_GUARD";     // Patch 7 gated reboot, heap fragmentation
     default:                return "UNKNOWN";
   }
 }
@@ -443,25 +580,6 @@ const char* bleStateName(BleState s) {
   }
 }
 
-// tiny JSON scalar reader, enough for our own single-level records
-static String jsonRaw(const String& s, const char* key) {
-  String k = String("\"") + key + "\":";
-  int p = s.indexOf(k);
-  if (p < 0) return String();
-  p += k.length();
-  int e = p;
-  while (e < (int)s.length() && s[e] != ',' && s[e] != '}') e++;
-  return s.substring(p, e);
-}
-static long  jsonLong (const String& s, const char* key) { return jsonRaw(s, key).toInt(); }
-static float jsonFloat(const String& s, const char* key) { return jsonRaw(s, key).toFloat(); }
-static String withTs(const String& line, long ts) {
-  int p = line.indexOf("\"t\":");
-  if (p < 0) return line;
-  int e = line.indexOf(',', p);
-  if (e < 0) return line;
-  return line.substring(0, p + 4) + String(ts) + line.substring(e);
-}
 
 // ============================================================
 //  SECTION 3 - JK BMS PROTOCOL
@@ -558,7 +676,7 @@ static volatile bool bleLinkUp = false;        // ACL state from callbacks
 
 class ClientCB : public NimBLEClientCallbacks {
   void onConnect(NimBLEClient*) override { bleLinkUp = true; }
-  void onDisconnect(NimBLEClient*) override {
+  void onDisconnect(NimBLEClient*, int /* reason */) override {
     bleLinkUp = false;
     chrFfe1 = nullptr;                          // handle is dead, never reuse
     Serial.println("[BLE] disconnected");
@@ -623,7 +741,7 @@ static void bleTask(void*) {
 
   bleClient = NimBLEDevice::createClient();
   bleClient->setClientCallbacks(&clientCb, false);
-  bleClient->setConnectTimeout(BLE_CONNECT_TIMEOUT_S);
+  bleClient->setConnectTimeout(BLE_CONNECT_TIMEOUT_S * 1000UL);
   bleState = BLE_IDLE;
 
   for (;;) {
@@ -633,7 +751,12 @@ static void bleTask(void*) {
     switch (bleState) {
 
       case BLE_IDLE:
-        if ((int32_t)(now - nextAttempt) >= 0) {
+        // Patch 7: a BLE (re)connect never starts while netTask is in
+        // the middle of a WiFi join -- both want the radio for scans and
+        // the join is the shorter of the two. The flag is a deadline, so
+        // a join that never reports back cannot hold BLE off for more
+        // than NET_JOIN_TIMEOUT_MS.
+        if ((int32_t)(now - nextAttempt) >= 0 && !wifiJoinActive(now)) {
           bleState = BLE_CONNECTING;
           stateSince = now;
         }
@@ -832,8 +955,12 @@ static void packVUpdate(float v, float dt) {
 // A sustained change IS still honoured: SOC_OUTLIER_CONFIRM repeats
 // of the same implausible value are accepted, so a genuine BMS
 // recalibration gets through within a few control ticks.
+static bool bmsSnapshotFresh(const BmsData& b) {
+  return b.lastFrameMs && millis() - b.lastFrameMs < BMS_FRAME_TIMEOUT_MS;
+}
+
 static void socUpdate(const BmsData& b, uint32_t now) {
-  if (!bmsFresh()) {
+  if (!bmsSnapshotFresh(b)) {
     // No data is UNKNOWN. It is never 0%, and nothing downstream may
     // turn it into 0% and then act on it.
     socStableVal = -1;
@@ -955,13 +1082,53 @@ static void saveCounters() {
   prefs.putInt("day", dayStamp);
   prefs.putInt("dsyn", daySynced);
   prefs.putUChar("mso", todayMinSoc);
-  prefs.putUInt("qp", queuePos);
+  // "qp" (the old single-file queue offset) is no longer written: the
+  // queue head lives in /q/head. It is still read once, at the first
+  // boot after the upgrade, as a fallback for a missing /queue.pos.
   prefs.putInt("adj", clockAdj);
   prefs.putUInt("us", utilitySecToday);
   prefs.putUInt("ls", lightSecToday);
   prefs.putUInt("ts", travelSecToday);
   prefs.putInt("pvg", pvGoodMin);      // PV evidence survives a midday reboot
   prefs.putLong64("ep", (int64_t)nowEpoch());
+}
+
+// Patch 8 restart-resume: called every COUNTER_SAVE_MS (1 min) from loop().
+// Writes only the keys whose value moved since the last write, so a
+// restart loses at most a minute of energy accounting. The clock hint
+// "ep" is refreshed every 5 min as before. saveCounters() (rollover,
+// planned reboot) still writes everything.
+static void saveCountersChanged() {
+  static bool  primed = false;
+  static float sTc, sTd, sTp, sTv;
+  static double sLc, sLd;
+  static int32_t sDay, sDsyn, sAdj, sPvg;
+  static uint8_t sMso;
+  static uint32_t sUs, sLs, sTs, sEpAt;
+  const uint32_t now = millis();
+  if (!primed) {
+    // The values loadCounters() read are what NVS already holds.
+    primed = true;
+    sTc = todayChgWh; sTd = todayDisWh; sTp = todayPeakW; sTv = todayPvWh;
+    sLc = lifeChgWh; sLd = lifeDisWh; sDay = dayStamp; sDsyn = daySynced;
+    sMso = todayMinSoc; sAdj = clockAdj; sUs = utilitySecToday;
+    sLs = lightSecToday; sTs = travelSecToday; sPvg = pvGoodMin; sEpAt = now;
+  }
+  if (todayChgWh != sTc) { prefs.putFloat("tc", todayChgWh); sTc = todayChgWh; }
+  if (todayDisWh != sTd) { prefs.putFloat("td", todayDisWh); sTd = todayDisWh; }
+  if (todayPeakW != sTp) { prefs.putFloat("tp", todayPeakW); sTp = todayPeakW; }
+  if (todayPvWh  != sTv) { prefs.putFloat("tv", todayPvWh);  sTv = todayPvWh; }
+  if (lifeChgWh  != sLc) { prefs.putDouble("lc", lifeChgWh); sLc = lifeChgWh; }
+  if (lifeDisWh  != sLd) { prefs.putDouble("ld", lifeDisWh); sLd = lifeDisWh; }
+  if (dayStamp   != sDay)  { prefs.putInt("day", dayStamp);   sDay = dayStamp; }
+  if (daySynced  != sDsyn) { prefs.putInt("dsyn", daySynced); sDsyn = daySynced; }
+  if (todayMinSoc != sMso) { prefs.putUChar("mso", todayMinSoc); sMso = todayMinSoc; }
+  if (clockAdj   != sAdj)  { prefs.putInt("adj", clockAdj);   sAdj = clockAdj; }
+  if (utilitySecToday != sUs) { prefs.putUInt("us", utilitySecToday); sUs = utilitySecToday; }
+  if (lightSecToday   != sLs) { prefs.putUInt("ls", lightSecToday);   sLs = lightSecToday; }
+  if (travelSecToday  != sTs) { prefs.putUInt("ts", travelSecToday);  sTs = travelSecToday; }
+  if (pvGoodMin  != sPvg) { prefs.putInt("pvg", pvGoodMin); sPvg = pvGoodMin; }
+  if (now - sEpAt >= 300000UL) { prefs.putLong64("ep", (int64_t)nowEpoch()); sEpAt = now; }
 }
 
 // ---- source persistence (config.h 8o) ----------------------------
@@ -1089,9 +1256,19 @@ static int buildResetJson(char* out, size_t cap) {
   return n;
 }
 
+// Patch 7: defined with the network and queue code further down.
+static int      netRssi();
+static uint32_t queueQueued();
+static int      buildLiveExtra(char* out, size_t cap);
+
+// Patch 7: called ONLY by liveSnapshotTick() on loopTask, once a second,
+// into liveBuf under liveLock. /api/live and pushLive() copy that
+// snapshot; nothing builds this on the async_tcp stack any more.
 static int buildLiveJson(char* out, size_t cap) {
-  char resets[560];
+  static char resets[560];          // loopTask only: static keeps them off its stack
   buildResetJson(resets, sizeof(resets));
+  static char extra[1100];
+  if (buildLiveExtra(extra, sizeof(extra)) >= (int)sizeof(extra)) extra[0] = 0;
   BmsData b = bmsGet();
   time_t t = nowEpoch();
   return snprintf(out, cap,
@@ -1131,7 +1308,7 @@ static int buildLiveJson(char* out, size_t cap) {
     "\"loadFilt\":%.1f,\"srcPhase\":\"%s\",\"srcDwellS\":%lu,"
     "\"cutoff\":%s,\"buzz\":%u,\"emerg\":%s,"
     "\"bmsLink\":%s,\"ble\":\"%s\",\"reconn\":%lu,"
-    "\"rssi\":%d,\"buffered\":%u,\"heap\":%lu,\"up\":%lu}",
+    "\"rssi\":%d,\"buffered\":%lu,\"heap\":%lu,\"up\":%lu%s%s}",
     (long)t, ntpSynced ? "true" : "false",
     b.packV, b.packI, b.packW, b.soc, b.remainAh,
     b.cell[0], b.cell[1], b.cell[2], b.cell[3],
@@ -1160,7 +1337,7 @@ static int buildLiveJson(char* out, size_t cap) {
     wxAgreement(),
     wxRelevantCloud(), wxRelevantRain(),
     predToday().baseWh, predToday().predWh,
-    resetReasonName((uint8_t)bootReason), sysFault ? "true" : "false",
+    resetReasonName(bootReasonEx), sysFault ? "true" : "false",
     (unsigned long)relayOps,
     panicTask, (unsigned long)panicPc,
     (unsigned long)ESP.getMaxAllocHeap(),
@@ -1189,8 +1366,9 @@ static int buildLiveJson(char* out, size_t cap) {
     loadCut ? "true" : "false", (unsigned)buzzMode, emergAlarm ? "true" : "false",
     bmsFresh() ? "true" : "false",
     bleStateName(bleState), (unsigned long)bleReconnects,
-    WiFi.RSSI(), bufferedLines,
-    (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
+    netRssi(), (unsigned long)queueQueued(),
+    (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis() / 1000),
+    extra[0] ? "," : "", extra);
 }
 
 static int buildSampleJson(char* out, size_t cap, time_t t, const BmsData& b) {
@@ -1206,40 +1384,309 @@ static int buildSampleJson(char* out, size_t cap, time_t t, const BmsData& b) {
 //
 //  A fresh handshake costs ~1.5 s and ~40 kB, which is why v3
 //  could not push faster than every 15 s. One session is opened
-//  and reused; it is dropped and rebuilt on error, when it goes
-//  stale, or when free heap falls below HEAP_TLS_FLOOR.
+//  and reused. The client stays allocated across socket failures
+//  and is released on station loss.
 //
 //  Only netTask may call these.
 // ============================================================
+static std::atomic<WifiLinkState> wifiLinkState{WifiLinkState::Starting};
+static std::atomic<bool> wifiDefaultRoute{false};
+static std::atomic<uint32_t> wifiStationRestarts{0};
+static std::atomic<NetworkCheck> dnsCheck{NET_UNKNOWN};
+static std::atomic<NetworkCheck> internetCheck{NET_UNKNOWN};
+static std::atomic<NetworkCheck> firebaseCheck{NET_UNKNOWN};
+static constexpr uint32_t NETWORK_DIAG_INTERVAL_MS = 60000UL;
+
+// The /api/live snapshot: built once a second by loopTask (the owner of
+// almost every value in it), copied by the API handler and pushLive().
+#ifndef LIVE_JSON_CAP
+#define LIVE_JSON_CAP 4096
+#endif
+static SemaphoreHandle_t liveLock = nullptr;
+static char liveBuf[LIVE_JSON_CAP];
+static int  liveLen = 0;
+
+// ---- Patch 7: network supervision state -------------------------------
+//
+// netTask owns the NetSupervisor and the Wi-Fi driver. Everything other
+// tasks need is published here: a small struct under a spinlock, and a
+// few atomics. Nothing outside netTask calls a WiFi.* or esp_wifi_* that
+// changes state.
+
+
+// Reboot requests, raised by netTask, decided by loopTask through the
+// safe gate (RebootGate.h). One flag per requester, plain load/store only:
+// atomic fetch_or / fetch_and are library calls that sit in IRAM on the
+// ESP32, and the first Patch 7 link overflowed IRAM because of them.
+static std::atomic<bool> rebootReqNet{false};
+static std::atomic<bool> rebootReqHeap{false};
+static char rebootBlock[40] = "";         // last gate verdict, loopTask writes
+static uint32_t autoRebootCount = 0;      // lifetime, NVS "arc"
+
+static NetStatus netStat;
+static portMUX_TYPE netStatMux = portMUX_INITIALIZER_UNLOCKED;
+
+static NetStatus netStatGet() {
+  NetStatus s;
+  portENTER_CRITICAL(&netStatMux);
+  s = netStat;
+  portEXIT_CRITICAL(&netStatMux);
+  return s;
+}
+
+static const char* triName(uint8_t t) {
+  return t == (uint8_t)sp::Tri::Up ? "up" : t == (uint8_t)sp::Tri::Down ? "down" : "unknown";
+}
+
+// IEEE 802.11 / ESP-IDF disconnect reasons by name (wifi_err_reason_t).
+static const char* wifiReasonName(int r) {
+  switch (r) {
+    case -1:  return "none";
+    case 1:   return "UNSPECIFIED";
+    case 2:   return "AUTH_EXPIRE";
+    case 3:   return "AUTH_LEAVE";
+    case 4:   return "ASSOC_EXPIRE";
+    case 5:   return "ASSOC_TOOMANY";
+    case 6:   return "NOT_AUTHED";
+    case 7:   return "NOT_ASSOCED";
+    case 8:   return "ASSOC_LEAVE";
+    case 9:   return "ASSOC_NOT_AUTHED";
+    case 10:  return "DISASSOC_PWRCAP_BAD";
+    case 11:  return "DISASSOC_SUPCHAN_BAD";
+    case 13:  return "IE_INVALID";
+    case 14:  return "MIC_FAILURE";
+    case 15:  return "4WAY_HANDSHAKE_TIMEOUT";
+    case 16:  return "GROUP_KEY_UPDATE_TIMEOUT";
+    case 17:  return "IE_IN_4WAY_DIFFERS";
+    case 18:  return "GROUP_CIPHER_INVALID";
+    case 19:  return "PAIRWISE_CIPHER_INVALID";
+    case 20:  return "AKMP_INVALID";
+    case 23:  return "802_1X_AUTH_FAILED";
+    case 24:  return "CIPHER_SUITE_REJECTED";
+    case 34:  return "MISSING_ACKS";
+    case 200: return "BEACON_TIMEOUT";
+    case 201: return "NO_AP_FOUND";
+    case 202: return "AUTH_FAIL";
+    case 203: return "ASSOC_FAIL";
+    case 204: return "HANDSHAKE_TIMEOUT";
+    case 205: return "CONNECTION_FAIL";
+    case 206: return "AP_TSF_RESET";
+    case 207: return "ROAMING";
+    case 208: return "ASSOC_COMEBACK_TIME_TOO_LONG";
+    case 209: return "SA_QUERY_TIMEOUT";
+    case 210: return "NO_AP_FOUND_W_COMPATIBLE_SECURITY";
+    case 211: return "NO_AP_FOUND_IN_AUTHMODE_THRESHOLD";
+    case 212: return "NO_AP_FOUND_IN_RSSI_THRESHOLD";
+    default:  return "OTHER";
+  }
+}
+
+// ---- net + queue event ring (/api/netlog) ------------------------------
+enum NetEvt : uint8_t {
+  EV_BOOT = 1, EV_DISCONNECT, EV_LINK_UP, EV_GW_FAIL, EV_ZOMBIE, EV_QUICK_RETRY,
+  EV_SOFT_RECONNECT, EV_STATION_RESTART, EV_REBOOT_REQUEST, EV_REBOOT_DEFER,
+  EV_REBOOT_GO, EV_LAN_PROVEN, EV_UPSTREAM, EV_COEX, EV_HEAP_LOW,
+  EV_QUEUE_JAM, EV_QUEUE_POISON, EV_QUEUE_DOWNSAMPLE, EV_QUEUE_DROP,
+  EV_QUEUE_IO, EV_ACK_STALE, EV_FAULT_INJECT, EV_CLOUD_MODE
+};
+static const char* netEvtName(uint8_t e) {
+  switch (e) {
+    case EV_BOOT:             return "boot";
+    case EV_DISCONNECT:       return "disconnect";
+    case EV_LINK_UP:          return "link-up";
+    case EV_GW_FAIL:          return "gateway-probe-failed";
+    case EV_ZOMBIE:           return "zombie";
+    case EV_QUICK_RETRY:      return "quick-retry";
+    case EV_SOFT_RECONNECT:   return "step1-soft-reconnect";
+    case EV_STATION_RESTART:  return "step2-station-restart";
+    case EV_REBOOT_REQUEST:   return "step3-reboot-request";
+    case EV_REBOOT_DEFER:     return "reboot-deferred";
+    case EV_REBOOT_GO:        return "reboot";
+    case EV_LAN_PROVEN:       return "lan-proven";
+    case EV_UPSTREAM:         return "upstream";
+    case EV_COEX:             return "coex";
+    case EV_HEAP_LOW:         return "heap-low";
+    case EV_QUEUE_JAM:        return "queue-jam";
+    case EV_QUEUE_POISON:     return "queue-poison";
+    case EV_QUEUE_DOWNSAMPLE: return "queue-downsample";
+    case EV_QUEUE_DROP:       return "queue-drop";
+    case EV_QUEUE_IO:         return "queue-io-error";
+    case EV_ACK_STALE:        return "ack-stale";
+    case EV_FAULT_INJECT:     return "fault-inject";
+    case EV_CLOUD_MODE:       return "cloud-mode";
+    default:                  return "?";
+  }
+}
+// Each entry carries the context it happened in (Part H.1): rssi, ladder
+// step, heap, largest block and queue depth. Heap and block are stored in
+// 16-byte units to keep an entry at 24 B (32 entries = 768 B).
+struct NetLogRec {
+  uint32_t ep; uint32_t upS; int32_t b; int16_t a;
+  uint16_t heap16, block16, queued;
+  int8_t rssi; uint8_t step; uint8_t ev; uint8_t pad;
+};
+#define NETLOG_N 32
+static NetLogRec netLog[NETLOG_N];
+static uint8_t   netLogHead = 0, netLogCount = 0;
+static portMUX_TYPE netLogMux = portMUX_INITIALIZER_UNLOCKED;
+
+static QueueStat queueStatGet();            // defined in section 9
+
+static void netLogPush(uint8_t ev, int16_t a, int32_t b) {
+  NetLogRec r;
+  r.ep = timeReady() ? (uint32_t)nowEpoch() : 0;
+  r.upS = millis() / 1000UL;
+  r.ev = ev; r.pad = 0; r.a = a; r.b = b;
+  const NetStatus ns = netStatGet();
+  const uint32_t q = queueStatGet().queued;
+  r.rssi = (int8_t)ns.rssi; r.step = ns.ladder;
+  r.heap16 = (uint16_t)(ESP.getFreeHeap() >> 4);
+  r.block16 = (uint16_t)(ESP.getMaxAllocHeap() >> 4);
+  r.queued = q > 65535u ? 65535u : (uint16_t)q;
+  portENTER_CRITICAL(&netLogMux);
+  netLog[netLogHead] = r;
+  netLogHead = (netLogHead + 1) % NETLOG_N;
+  if (netLogCount < NETLOG_N) netLogCount++;
+  portEXIT_CRITICAL(&netLogMux);
+}
+
+static bool validIpv4(const IPAddress& ip) {
+  return ip[0] != 0 && ip[0] != 127 && ip[0] < 224;
+}
+
+static bool wifiLanReady() {
+  return WiFi.STA.connected() && WiFi.STA.hasIP() && validIpv4(WiFi.localIP());
+}
+
+static bool wifiHasRoute() {
+  return wifiLanReady() && validIpv4(WiFi.gatewayIP());
+}
+
+static const char* wifiLinkName(WifiLinkState state) {
+  switch (state) {
+    case WifiLinkState::Up:           return "up";
+    case WifiLinkState::Verifying:    return "verifying";   // address, gateway not yet proven
+    case WifiLinkState::Zombie:       return "zombie";      // address, gateway silent
+    case WifiLinkState::Dhcp:         return "dhcp";
+    case WifiLinkState::Reconnecting: return "reconnecting";
+    default:                          return "starting";
+  }
+}
+
+static const char* networkCheckName(NetworkCheck check) {
+  switch (check) {
+    case NET_UP: return "up";
+    case NET_DOWN: return "down";
+    default: return "unknown";
+  }
+}
+
+static uint32_t firebaseRetrySince = 0;
+static bool firebaseRetryPending = false;
+static constexpr uint32_t FIREBASE_TRANSPORT_RETRY_MS = 15000UL;
+
+static void reportFirebaseResult(bool ok, const char* detail, int code) {
+  static uint32_t lastReport = 0;
+  static NetworkCheck lastReported = NET_UNKNOWN;
+  uint32_t now = millis();
+  NetworkCheck check = ok ? NET_UP : NET_DOWN;
+  firebaseCheck = check;
+  bool changed = lastReported != check;
+  uint32_t interval = changed ? LIVE_PUSH_MS : NETWORK_DIAG_INTERVAL_MS;
+  if (lastReported == NET_UNKNOWN || ((changed || !ok) && now - lastReport >= interval)) {
+    lastReported = check;
+    lastReport = now;
+    if (code) Serial.printf("[fb] %s | %s=%d\n", ok ? "UP" : "DOWN", detail, code);
+    else Serial.printf("[fb] %s | %s\n", ok ? "UP" : "DOWN", detail);
+  }
+}
+
+// HTTPClient's destructor stops its socket even after end() kept it open.
+static HTTPClient* firebaseHttp = nullptr;
 static WiFiClientSecure* tls = nullptr;
+
+// Drains a reply. With a buffer it also keeps the first cap-1 bytes
+// (Patch 8: GET /commands/house reads its small body this way, on the
+// same TLS session -- no second client, no String).
+class FirebaseResponseSink : public Stream {
+public:
+  char*  buf = nullptr;
+  size_t cap = 0, len = 0;
+  bool   overflow = false;
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  size_t write(uint8_t c) override { return write(&c, 1); }
+  size_t write(const uint8_t* d, size_t n) override {
+    if (buf && cap) {
+      size_t take = n;
+      if (len + take > cap - 1) { take = cap - 1 - len; overflow = true; }
+      memcpy(buf + len, d, take);
+      len += take;
+      buf[len] = 0;
+    }
+    return n;
+  }
+};
+// millis() of the last successful Firebase request (netTask writes).
+// Feeds the supervisor's L5 evidence and the queue jam detector.
+static std::atomic<uint32_t> cloudLastOkMs{0};
+static uint32_t fbOkCount = 0, fbFailCount = 0;    // netTask only
 static uint32_t tlsLastUse = 0;
+static uint32_t tlsConnectHeap = 0;  // free heap before the current TLS handshake
 
 static void tlsDrop(const char* why) {
   if (!tls) return;
   Serial.printf("[fb] TLS session dropped: %s\n", why);
-  tls->stop();
+  delete firebaseHttp;                // it can still refer to the TLS client
+  firebaseHttp = nullptr;
   delete tls;
   tls = nullptr;
+  tlsConnectHeap = 0;
 }
 
 static bool tlsEnsure() {
-  if (tls) {
-    bool stale = (millis() - tlsLastUse) > TLS_IDLE_MAX_MS;
-    if (stale || !tls->connected()) tlsDrop(stale ? "idle timeout" : "peer closed");
+  if (tls && tls->connected()) {
+    if (firebaseHttp && millis() - tlsLastUse <= TLS_IDLE_MAX_MS) return true;
+    tls->stop();                        // reuse the client object for the next socket
   }
-  if (!tls && ESP.getFreeHeap() < HEAP_TLS_FLOOR) return false;
+  uint32_t freeHeap = ESP.getFreeHeap();
+  if (freeHeap < HEAP_TLS_FLOOR) return false;
+  tlsConnectHeap = freeHeap;
   if (!tls) {
     tls = new WiFiClientSecure();
     if (!tls) return false;
-    tls->setInsecure();               // see README known limits
+    tls->setInsecure();                 // see README known limits
     tls->setTimeout(8);
+    tls->setHandshakeTimeout(8);
   }
-  return true;
+  if (!firebaseHttp) firebaseHttp = new HTTPClient();
+  return firebaseHttp != nullptr;
 }
 
-static bool fbRequest(const char* method, const String& path, const String& body) {
-  if (WiFi.status() != WL_CONNECTED) return false;
-  if (!tlsEnsure()) { Serial.println("[fb] low heap, push skipped"); return false; }
+static bool firebaseTransportFailed(const char* detail, int code) {
+  if (tls && tls->connected()) tls->stop();
+  tlsConnectHeap = 0;
+  firebaseRetrySince = millis();
+  firebaseRetryPending = true;
+  reportFirebaseResult(false, detail, code);
+  return false;
+}
+
+// Patch 7: path is a plain C string and the URL is built with snprintf,
+// so a push every LIVE_PUSH_MS no longer concatenates Strings. codeOut
+// (may be nullptr) receives the HTTP status, so the uploader can tell a
+// rejected record (400) from a transport failure.
+static bool fbRequestEx(const char* method, const char* path, const char* body, int* codeOut,
+                        char* respOut, size_t respCap) {
+  if (codeOut) *codeOut = 0;
+  if (respOut && respCap) respOut[0] = 0;
+  if (!wifiHasRoute()) return false;
+  if (firebaseRetryPending) {
+    if (millis() - firebaseRetrySince < FIREBASE_TRANSPORT_RETRY_MS) return false;
+    firebaseRetryPending = false;
+  }
+  if (!tlsEnsure()) return firebaseTransportFailed("TLS client unavailable", 0);
 
   // The path MUST start with '/'. An empty path used to yield
   //   https://<host>.json
@@ -1247,30 +1694,71 @@ static bool fbRequest(const char* method, const String& path, const String& body
   // sendRequest returns <= 0, and the caller sees a permanent failure.
   // That is what silently broke every backlog upload: the root
   // multi-path PATCH is the one call that passes a root path.
-  String p = path;
-  if (p.length() == 0 || p[0] != '/') p = "/" + p;
+  static char url[256];
+  const char* sep = (path && path[0] == '/') ? "" : "/";
+  int ul = snprintf(url, sizeof(url), "https://%s%s%s.json%s%s", FIREBASE_HOST, sep, path ? path : "",
+                    FIREBASE_AUTH[0] ? "?auth=" : "", FIREBASE_AUTH);
+  if (ul <= 0 || ul >= (int)sizeof(url)) return firebaseTransportFailed("URL too long", 0);
 
-  String url = "https://" + String(FIREBASE_HOST) + p + ".json";
-  if (strlen(FIREBASE_AUTH)) url += "?auth=" + String(FIREBASE_AUTH);
-
-  HTTPClient http;
+  HTTPClient& http = *firebaseHttp;
   http.setReuse(true);                // keep the socket for the next push
   http.setConnectTimeout(6000);
   http.setTimeout(8000);
-  if (!http.begin(*tls, url)) { tlsDrop("begin failed"); return false; }
-  http.addHeader("Content-Type", "application/json");
-  int code = http.sendRequest(method, body);
+  if (!http.begin(*tls, url)) return firebaseTransportFailed("HTTP client setup failed", 0);
+  int code;
+  if (body) {
+    http.addHeader("Content-Type", "application/json");
+    // The byte overload sends directly from the caller's buffer.
+    // The String overload takes its payload by value and duplicates it on the heap.
+    auto* payload = reinterpret_cast<uint8_t*>(const_cast<char*>(body));
+    code = http.sendRequest(method, payload, strlen(body));
+  } else {
+    code = http.sendRequest(method);            // GET: no body
+  }
+  // Consume the response before reusing the connection. The HTTP status
+  // already acknowledges a write even if the reply body cannot be drained.
+  bool truncated = false;
+  if (code > 0 && http.getSize() != 0) {
+    FirebaseResponseSink sink;
+    if (respOut && respCap) { sink.buf = respOut; sink.cap = respCap; }
+    if (http.writeToStream(&sink) < 0) http.setReuse(false);
+    truncated = sink.overflow;
+  }
   http.end();
 
-  if (code <= 0) { tlsDrop("transport error"); return false; }
+  if (codeOut) *codeOut = code;
+  if (code <= 0) { fbFailCount++; return firebaseTransportFailed("transport code", code); }
   tlsLastUse = millis();
-  return code >= 200 && code < 300;
+  bool ok = code >= 200 && code < 300;
+  if (ok) { fbOkCount++; cloudLastOkMs.store(millis() | 1); } else fbFailCount++;
+  reportFirebaseResult(ok, "HTTP", code);
+  if (truncated && respOut) respOut[0] = 0;      // never parse half a reply
+  return ok;
 }
 
+// Patch 8: read a small node (the remote light command) over the same
+// session. resp receives the JSON text, "null" when the node is empty.
+static bool fbGet(const char* path, char* resp, size_t cap) {
+  return fbRequestEx("GET", path, nullptr, nullptr, resp, cap) && resp[0];
+}
+
+static bool fbRequest(const char* method, const char* path, const char* body, int* codeOut) {
+  return fbRequestEx(method, path, body, codeOut, nullptr, 0);
+}
+
+// Copies loopTask's once-a-second snapshot (liveBuf) and PUTs it. The
+// buffer is allocated on first use.
 static void pushLive() {
-  static char buf[3800];
-  buildLiveJson(buf, sizeof(buf));
-  fbRequest("PUT", "/live", buf);
+  static bool lastLiveOk = false;
+  // Patch 8: sent straight from liveBuf with liveLock held, instead of a
+  // 4 kB heap copy. loopTask only ever TRIES the lock (timeout 0), so it
+  // skips one snapshot rebuild while a push is in flight; it never waits.
+  if (!liveLock || xSemaphoreTake(liveLock, pdMS_TO_TICKS(50)) != pdTRUE) return;
+  if (liveLen <= 0) { xSemaphoreGive(liveLock); return; }
+  bool ok = fbRequest("PUT", "/live", liveBuf, nullptr);
+  xSemaphoreGive(liveLock);
+  if (ok && !lastLiveOk) Serial.println("[fb] live snapshot uploaded");
+  lastLiveOk = ok;
 }
 
 // Write one day's totals under an EXPLICIT date. Never derives the
@@ -1286,7 +1774,7 @@ static bool pushDailyFor(int32_t stamp, float chg, float dis, float harvest,
     chg, dis, harvest, peak, minSoc, (unsigned long)utilMin,
     closed ? "true" : "false");
   char path[24]; snprintf(path, sizeof(path), "/daily/%s", date);
-  return fbRequest("PATCH", path, body);
+  return fbRequest("PATCH", path, body, nullptr);
 }
 
 // today's running totals, refreshed while the day is still open
@@ -1298,75 +1786,211 @@ static void pushDailyToday() {
 
 // ============================================================
 //  SECTION 9 - FLASH LOG STORE
+//
+//  Patch 7. The offline queue is QueueStore.h: segment files under
+//  /q, a head file, a journal, crash-safe downsampling instead of
+//  blind drops, a sequence number on every record and a quarantine
+//  file for poison lines. The single /queue.jsonl + /queue.pos left by
+//  earlier firmware is adopted at boot and drained first, so nothing
+//  already queued is lost by the upgrade.
+//
+//  ONE OWNER PER RESOURCE
+//    fsLock     guards QueueStore and every multi-step file operation
+//    loopTask   QueueStore::append() only, with a LOOP_FS_WAIT_MS
+//               try-lock. A sample that cannot get the lock waits in
+//               logPend* and is retried on the next pass (20 ms).
+//    netTask    everything else: applying acks, maintenance (one 4 kB
+//               chunk per step, lock released between steps), the
+//               batch cache that /api/queue serves, daily/history prune
+//    async_tcp  never touches QueueStore. It reads the batch cache
+//               under qLock and hands acknowledgements to netTask.
 // ============================================================
-static void savePos() {
-  File f = LittleFS.open(QUEUE_POS_FILE, "w");
-  if (!f) return;
-  f.print(queuePos);
-  f.close();
-}
+#define FS_BASE "/littlefs"
 
-static void loadPos() {
-  File f = LittleFS.open(QUEUE_POS_FILE, "r");
-  if (!f) { queuePos = prefs.getUInt("qp", 0); return; }
-  queuePos = (uint32_t)f.readString().toInt();
-  f.close();
-}
-
-static void countQueue() {
-  bufferedLines = 0;
-  if (!fsOk) return;
-  FS_LOCK();
-  File f = LittleFS.open(QUEUE_FILE, "r");
-  if (f) {
-    if (queuePos > f.size()) queuePos = f.size();
-    f.seek(queuePos);
-    while (f.available()) { f.readStringUntil('\n'); bufferedLines++; }
-    f.close();
+// POSIX file calls on the LittleFS mount. File descriptors rather than
+// FILE* so no stdio buffer is allocated per call.
+class PosixQueueFs : public sp::QueueFs {
+public:
+  long size(const char* p) override {
+    char f[80]; full(p, f, sizeof(f));
+    struct stat st;
+    return ::stat(f, &st) == 0 ? (long)st.st_size : -1;
   }
-  FS_UNLOCK();
+  long read(const char* p, long off, char* buf, long n) override {
+    char f[80]; full(p, f, sizeof(f));
+    int fd = ::open(f, O_RDONLY);
+    if (fd < 0) return -1;
+    long r = -1;
+    if (::lseek(fd, off, SEEK_SET) == off) {
+      long got = 0;
+      while (got < n) {
+        ssize_t k = ::read(fd, buf + got, n - got);
+        if (k <= 0) break;
+        got += k;
+      }
+      r = got;
+    }
+    ::close(fd);
+    return r;
+  }
+  bool append(const char* p, const char* d, long n) override {
+    char f[80]; full(p, f, sizeof(f));
+    int fd = ::open(f, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return false;
+    bool ok = writeAll(fd, d, n);
+    return (::close(fd) == 0) && ok;
+  }
+  // Replace through a temporary and an atomic rename, so a reset in the
+  // middle leaves the old content or the new, never a torn file.
+  bool writeFile(const char* p, const char* d, long n) override {
+    char f[80]; full(p, f, sizeof(f));
+    if (n == 0) {
+      int fd = ::open(f, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+      return fd >= 0 && ::close(fd) == 0;
+    }
+    char t[84]; snprintf(t, sizeof(t), "%s~", f);
+    int fd = ::open(t, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return false;
+    bool ok = writeAll(fd, d, n);
+    ok = (::close(fd) == 0) && ok;
+    if (!ok) { ::unlink(t); return false; }
+    return ::rename(t, f) == 0;
+  }
+  bool rename(const char* a, const char* b) override {
+    char fa[80], fb[80]; full(a, fa, sizeof(fa)); full(b, fb, sizeof(fb));
+    return ::rename(fa, fb) == 0;
+  }
+  bool remove(const char* p) override {
+    char f[80]; full(p, f, sizeof(f));
+    if (::unlink(f) == 0) return true;
+    return errno == ENOENT;
+  }
+  bool truncate(const char* p, long len) override {
+    char f[80]; full(p, f, sizeof(f));
+    return ::truncate(f, (off_t)len) == 0;
+  }
+  bool mkdir(const char* p) override {
+    char f[80]; full(p, f, sizeof(f));
+    struct stat st;
+    if (::stat(f, &st) == 0) return S_ISDIR(st.st_mode);
+    return ::mkdir(f, 0777) == 0;
+  }
+  int list(const char* dir, ListFn fn, void* ctx) override {
+    char f[80]; full(dir, f, sizeof(f));
+    DIR* d = ::opendir(f);
+    if (!d) return -1;
+    int n = 0;
+    struct dirent* e;
+    while ((e = ::readdir(d)) != nullptr) {
+      if (e->d_name[0] == '.') continue;
+      char p[112]; snprintf(p, sizeof(p), "%s/%s", f, e->d_name);
+      struct stat st;
+      fn(ctx, e->d_name, ::stat(p, &st) == 0 ? (long)st.st_size : 0);
+      n++;
+    }
+    ::closedir(d);
+    return n;
+  }
+  // LittleFS walks the whole tree to count used blocks, so the answer is
+  // cached for a minute; it is only a safety floor, not the budget.
+  long freeBytes() override {
+    const uint32_t now = millis();
+    if (!freeAt_ || now - freeAt_ > 60000UL) {
+      freeAt_ = now | 1;
+      size_t tot = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+      free_ = tot > used ? (long)(tot - used) : 0;
+    }
+    return free_;
+  }
+private:
+  static void full(const char* p, char* out, size_t cap) { snprintf(out, cap, FS_BASE "%s", p); }
+  static bool writeAll(int fd, const char* d, long n) {
+    long put = 0;
+    while (put < n) {
+      ssize_t k = ::write(fd, d + put, n - put);
+      if (k <= 0) return false;
+      put += k;
+    }
+    return true;
+  }
+  uint32_t freeAt_ = 0;
+  long free_ = -1;
+};
+
+static sp::QueueConfig queueConfig() {
+  sp::QueueConfig c;
+  c.dir       = "/q";
+  c.legacy    = QUEUE_FILE;
+  c.legacyPos = QUEUE_POS_FILE;
+  c.bad       = QUEUE_BAD_FILE;
+  c.segMax    = QUEUE_SEG_BYTES;
+  c.budget    = QUEUE_BUDGET_BYTES;
+  c.fsReserve = QUEUE_FS_RESERVE_BYTES;
+  c.badMax    = QUEUE_BAD_MAX_BYTES;
+  c.blockSize = 4096;
+  c.keepEvery = QUEUE_KEEP_EVERY;
+  return c;
+}
+static PosixQueueFs     qfs;
+static sp::QueueStore   qstore(qfs, queueConfig());
+
+// QueueStat (the published copy of the store's counters) is in SpTypes.h.
+static QueueStat qStat;
+static portMUX_TYPE qStatMux = portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<uint32_t> logDeferred{0};     // samples that had to wait for the lock
+static std::atomic<uint32_t> logDeferDrops{0};   // samples replaced while still waiting
+static std::atomic<uint32_t> qAppends{0};        // successful appends, so netTask can refresh its cache
+
+static QueueStat queueStatGet() {
+  QueueStat s;
+  portENTER_CRITICAL(&qStatMux);
+  s = qStat;
+  portEXIT_CRITICAL(&qStatMux);
+  return s;
 }
 
-static void resetQueue() {
-  LittleFS.remove(QUEUE_FILE);
-  queuePos = 0;
-  savePos();
-  bufferedLines = 0;
+// Caller holds fsLock.
+static void queuePublish() {
+  QueueStat s;
+  s.queued      = qstore.queued();
+  s.bad         = qstore.badCount();
+  s.downsampled = qstore.downsampled();
+  s.dropped     = qstore.dropped();
+  s.migrated    = qstore.migrated();
+  s.ioErrors    = qstore.ioErrors();
+  s.acked       = qstore.acked();
+  s.nextSeq     = qstore.nextSeq();
+  s.headSeq     = qstore.headSeq();
+  s.gen         = qstore.gen();
+  s.usage       = (uint32_t)qstore.usage();
+  s.segments    = (uint16_t)qstore.segments();
+  s.legacy      = qstore.legacyPresent();
+  s.busy        = qstore.busy();
+  s.truncOk     = qstore.truncateSupported();
+  portENTER_CRITICAL(&qStatMux);
+  s.oldestT = qStat.oldestT;
+  qStat = s;
+  portEXIT_CRITICAL(&qStatMux);
 }
 
-static void compactQueue() {
-  File in = LittleFS.open(QUEUE_FILE, "r");
-  if (!in) return;
-  if (queuePos >= in.size()) { in.close(); resetQueue(); return; }
-  in.seek(queuePos);
-  File out = LittleFS.open("/queue.tmp", "w");
-  if (!out) { in.close(); return; }
-  uint8_t buf[512];
-  int r;
-  while ((r = in.read(buf, sizeof(buf))) > 0) out.write(buf, r);
-  out.close();
-  in.close();
-  LittleFS.remove(QUEUE_FILE);
-  LittleFS.rename("/queue.tmp", QUEUE_FILE);
-  queuePos = 0;
-  savePos();
-  Serial.println("[queue] compacted");
+static void queueSetOldest(int32_t t) {
+  portENTER_CRITICAL(&qStatMux);
+  qStat.oldestT = t;
+  portEXIT_CRITICAL(&qStatMux);
 }
 
-static void dropOldest() {
-  File f = LittleFS.open(QUEUE_FILE, "r");
-  if (!f) return;
-  size_t target = f.size() / 4;
-  f.seek(target);
-  f.readStringUntil('\n');
-  uint32_t cut = f.position();
-  f.close();
-  if (cut > queuePos) queuePos = cut;
-  Serial.println("[queue] full, oldest quarter dropped");
-  compactQueue();
-}
-
-static void appendHistoryCsv(time_t t, const BmsData& b) {
+// History CSV row. pv and src are passed in, captured at the moment the
+// sample was taken, so a deferred write records the same values the
+// queue line carries.
+//
+// Patch 8: off by default (LOCAL_HISTORY_CSV 0). Only the removed local
+// web API ever read these files; Firebase /history (fed from the queue)
+// is the history. Old /h files still age out through pruneHistory().
+#ifndef LOCAL_HISTORY_CSV
+#define LOCAL_HISTORY_CSV 0
+#endif
+#if LOCAL_HISTORY_CSV
+static void appendHistoryCsv(time_t t, const BmsData& b, float pv, Source src) {
   char path[32];
   struct tm tmv; localtime_r(&t, &tmv);
   snprintf(path, sizeof(path), HISTORY_DIR "/%04d%02d%02d.csv",
@@ -1376,29 +2000,31 @@ static void appendHistoryCsv(time_t t, const BmsData& b) {
   if (!f) return;
   if (isNew) f.println("t,v,i,p,soc,pv,src");
   f.printf("%ld,%.2f,%.2f,%.1f,%u,%.1f,%u\n",
-           (long)t, b.packV, b.packI, b.packW, b.soc, pvW, (unsigned)srcActual);
+           (long)t, b.packV, b.packI, b.packW, b.soc, pv, (unsigned)src);
   f.close();
 }
+#endif
 
+// netTask only, fsLock held.
 static void pruneHistory() {
   if (!timeReady()) return;
   int32_t cutoff = dateStamp(nowEpoch() - (time_t)LOCAL_HISTORY_DAYS * 86400L);
 
-  String doomed[8];
+  char doomed[8][32];
   int nDoomed = 0;
 
   File dir = LittleFS.open(HISTORY_DIR);
   if (!dir || !dir.isDirectory()) { if (dir) dir.close(); return; }
   File e = dir.openNextFile();
   while (e && nDoomed < 8) {
-    String name = String(e.name());
-    e.close();
-    int slash = name.lastIndexOf('/');
-    String base = slash >= 0 ? name.substring(slash + 1) : name;
-    if (base.endsWith(".csv") && base.length() == 12) {
-      int32_t stamp = base.substring(0, 8).toInt();
-      if (stamp && stamp < cutoff) doomed[nDoomed++] = String(HISTORY_DIR "/") + base;
+    const char* name = e.name();
+    const char* slash = strrchr(name, '/');
+    const char* base = slash ? slash + 1 : name;
+    if (strlen(base) == 12 && strcmp(base + 8, ".csv") == 0) {
+      int32_t stamp = atol(base);              // stops at the '.'
+      if (stamp && stamp < cutoff) snprintf(doomed[nDoomed++], 32, HISTORY_DIR "/%s", base);
     }
+    e.close();
     e = dir.openNextFile();
   }
   if (e) e.close();
@@ -1406,18 +2032,77 @@ static void pruneHistory() {
 
   for (int i = 0; i < nDoomed; i++) {
     LittleFS.remove(doomed[i]);
-    Serial.printf("[hist] pruned %s\n", doomed[i].c_str());
+    Serial.printf("[hist] pruned %s\n", doomed[i]);
   }
 }
+
+// YYYY-MM-DD at the start of a daily.csv row -> YYYYMMDD, 0 if not a date.
+static int32_t dailyRowStamp(const String& row) {
+  if (row.length() < 10 || row[4] != '-' || row[7] != '-') return 0;
+  for (int i : {0, 1, 2, 3, 5, 6, 8, 9}) if (row[i] < '0' || row[i] > '9') return 0;
+  return row.substring(0, 4).toInt() * 10000 + row.substring(5, 7).toInt() * 100 + row.substring(8, 10).toInt();
+}
+
+// netTask only, fsLock held. Keeps the header plus the newest
+// DAILY_LOG_DAYS rows; written to a temporary and renamed over.
+//
+// dropFrom (YYYYMMDD, 0 = off): rows dated on or after it are removed.
+// Called with today's date once NTP has set the clock: a row for a
+// day that has not ended yet can only be one closed early by the old
+// UTC-before-Wi-Fi bug, and left in place it would block the real
+// row at midnight (appendDailyRow never writes a date twice).
+static void pruneDailyCsv(int32_t dropFrom) {
+  int rows = 0, early = 0;
+  File in = LittleFS.open(DAILY_FILE, "r");
+  if (!in) return;
+  while (in.available()) {
+    String row = in.readStringUntil('\n');
+    rows++;
+    int32_t st = dailyRowStamp(row);
+    if (dropFrom && st && st >= dropFrom) early++;
+  }
+  in.close();
+  if (rows <= DAILY_LOG_DAYS + 1 && !early) return;
+  in = LittleFS.open(DAILY_FILE, "r");
+  File out = LittleFS.open("/daily.tmp", "w");
+  bool ok = in && out;
+  if (ok) {
+    out.println(in.readStringUntil('\n'));            // header
+    int skip = rows - 1 - DAILY_LOG_DAYS;
+    for (int i = 0; i < skip; i++) in.readStringUntil('\n');
+    while (in.available()) {
+      String row = in.readStringUntil('\n');
+      row.trim();
+      int32_t st = dailyRowStamp(row);
+      if (dropFrom && st && st >= dropFrom) {
+        Serial.printf("[day] removed early-closed row %s from daily.csv\n", row.c_str());
+        continue;
+      }
+      if (row.length()) out.println(row);
+    }
+  }
+  if (in) in.close();
+  if (out) out.close();
+  // rename replaces atomically on LittleFS: no window without a daily.csv
+  if (ok) LittleFS.rename("/daily.tmp", DAILY_FILE);
+  else    LittleFS.remove("/daily.tmp");
+}
+
+static std::atomic<bool> fsPruneDue{true};       // set at rollover, done by netTask
 
 // daily.csv is the SOURCE OF TRUTH for monthly and yearly totals.
 // It is written first, before anything tries to reach the network,
 // so a rollover during an outage still produces a correct record.
-static void appendDailyRow(int32_t stamp) {
-  if (!fsOk || !stamp) return;
+//
+// Patch 7: loopTask waits at most LOOP_FS_WAIT_MS for the lock. When
+// it is busy this returns false and rolloverCheck() tries again on the
+// next pass, before it has changed anything. The prune that used to
+// follow (a whole-file rewrite) now runs on netTask.
+static bool appendDailyRow(int32_t stamp) {
+  if (!fsOk || !stamp) return true;
   char date[12]; stampToString(stamp, date);
 
-  FS_LOCK();
+  if (!fsTryLock(LOOP_FS_WAIT_MS)) return false;
   // Idempotence: never write the same day twice, however many times
   // a rollover is retried after a reboot.
   bool already = false;
@@ -1442,58 +2127,94 @@ static void appendDailyRow(int32_t stamp) {
       Serial.printf("[day] %s written to daily.csv\n", date);
     }
   }
-
-  // prune: keep the header plus the newest DAILY_LOG_DAYS rows
-  {
-    int rows = 0;
-    File in = LittleFS.open(DAILY_FILE, "r");
-    if (in) {
-      while (in.available()) { in.readStringUntil('\n'); rows++; }
-      in.close();
-    }
-    if (rows > DAILY_LOG_DAYS + 1) {
-      in = LittleFS.open(DAILY_FILE, "r");
-      File out = LittleFS.open("/daily.tmp", "w");
-      if (in && out) {
-        out.println(in.readStringUntil('\n'));            // header
-        int skip = rows - 1 - DAILY_LOG_DAYS;
-        for (int i = 0; i < skip; i++) in.readStringUntil('\n');
-        while (in.available()) {
-          String row = in.readStringUntil('\n');
-          row.trim();
-          if (row.length()) out.println(row);
-        }
-      }
-      if (in) in.close();
-      if (out) {
-        out.close();
-        LittleFS.remove(DAILY_FILE);
-        LittleFS.rename("/daily.tmp", DAILY_FILE);
-      }
-    }
-  }
-  pruneHistory();
   FS_UNLOCK();
+  fsPruneDue = true;
+  return true;
+}
+
+// ---- the sample logger (loopTask) ---------------------------------
+static char     logPendLine[200];
+static int      logPendLen = 0;
+static time_t   logPendT = 0;
+static BmsData  logPendB;
+static float    logPendPv = 0;
+static Source   logPendSrc = SRC_NONE;
+static bool     logPendCsvDone = false;
+static bool     logPendCounted = false;
+static uint8_t  logPendTries = 0;
+
+// Try to write the pending sample. Called every loop pass while one is
+// waiting; never waits more than LOOP_FS_WAIT_MS for the lock.
+static void logFlush() {
+  if (!logPendLen) return;
+  if (!fsTryLock(LOOP_FS_WAIT_MS)) {
+    if (!logPendCounted) { logPendCounted = true; logDeferred++; }
+    return;
+  }
+  uint32_t q = 0;
+  const bool ok = qstore.append(logPendLine, logPendLen, &q);
+  if (ok) qAppends++;
+#if LOCAL_HISTORY_CSV
+  if (!logPendCsvDone) { appendHistoryCsv(logPendT, logPendB, logPendPv, logPendSrc); logPendCsvDone = true; }
+#endif
+  queuePublish();
+  FS_UNLOCK();
+  if (ok || ++logPendTries >= 5) {
+    if (!ok) Serial.printf("[queue] sample t=%ld could not be stored (I/O errors %lu)\n",
+                           (long)logPendT, (unsigned long)qstore.ioErrors());
+    logPendLen = 0;
+  }
 }
 
 static void logSample() {
   if (!fsOk) return;
   BmsData b = bmsGet();
   if (!b.lastFrameMs) return;
-  time_t t = nowEpoch();
-  char line[220];
-  buildSampleJson(line, sizeof(line), t, b);
-
-  FS_LOCK();
-  File f = LittleFS.open(QUEUE_FILE, "a");
-  if (f) {
-    if (f.size() > QUEUE_MAX_BYTES) { f.close(); dropOldest(); f = LittleFS.open(QUEUE_FILE, "a"); }
-    if (f) { f.println(line); f.close(); bufferedLines++; }
+  if (logPendLen) {
+    logDeferDrops++;
+    Serial.println("[queue] previous sample still waiting for the flash lock - replaced");
   }
-  appendHistoryCsv(t, b);
-  FS_UNLOCK();
+  logPendT   = nowEpoch();
+  logPendB   = b;
+  logPendPv  = pvW;
+  logPendSrc = srcActual;
+  int n = buildSampleJson(logPendLine, sizeof(logPendLine), logPendT, b);
+  logPendLen = (n > 0 && n < (int)sizeof(logPendLine)) ? n : 0;
+  logPendCsvDone = false;
+  logPendCounted = false;
+  logPendTries = 0;
+  logFlush();
 }
 
+// ---- the batch cache served by /api/queue (netTask builds it) ------
+//
+// netTask peeks the next batch into qCache under qLock; the async
+// handler copies it out under the same lock. An acknowledgement is
+// validated against the cached batch and handed to netTask, which
+// applies it to the store. The handler never touches flash.
+#define QCACHE_CAP    3072
+#define QCACHE_HDR    384               // reserved in front of the items
+#define QCACHE_TAIL   448               // q array and trailer
+static SemaphoreHandle_t qLock = nullptr;
+static char            qCache[QCACHE_CAP];
+static int             qCacheLen = 0;
+static bool            qCacheValid = false;
+static sp::QueueBatch  qCacheBatch;
+static uint32_t        qCacheAppends = 0;     // appends seen when it was built
+static std::atomic<bool> qAckPending{false};
+static sp::QueueBatch  qAckBatch;             // owned by netTask once qAckPending is set
+static uint16_t        qAckK = 0;
+static uint8_t         qAckReason[sp::QB_MAX_LINES];
+static uint16_t        qAckN = 0;
+static std::atomic<uint32_t> qAcksAccepted{0}, qAcksStale{0};
+
+static int32_t firstItemT(const char* items, int len) {
+  long long t = 0;
+  int n = 0;
+  while (n < len && items[n] != '}') n++;
+  if (n < len && sp::qtext::fieldLong(items, n + 1, "t", &t)) return (int32_t)t;
+  return 0;
+}
 // ============================================================
 //  SECTION 10 - DAY ROLLOVER
 //
@@ -1501,18 +2222,46 @@ static void logSample() {
 //  named by dayStamp, never by the clock, so a rollover noticed
 //  late (reboot, outage, NTP step) still lands on the right date.
 // ============================================================
+static bool rollRetry = false;          // appendDailyRow() found the flash lock busy
+
 static void rolloverCheck() {
   if (!timeReady()) return;
   int32_t ds = dateStamp(nowEpoch());
   if (dayStamp == 0) { dayStamp = ds; return; }
   if (ds == dayStamp) return;
 
-  Serial.printf("[day] rollover %ld -> %ld, harvest %.1f Wh\n",
-                (long)dayStamp, (long)ds, harvestWhToday());
+  // A date that goes BACKWARDS is a clock or time-zone step, never the
+  // end of a day: closing here would write the open day early with
+  // partial counters (Patch 7 daily-totals fix). Before NTP, wait.
+  // Once NTP has set the clock it is the authority: the open day was
+  // mislabelled, so relabel it and keep counting -- nothing is closed.
+  if (ds < dayStamp) {
+    static int32_t warned = 0;
+    if (warned != dayStamp) {
+      warned = dayStamp;
+      Serial.printf("[day] clock date %ld is before the open day %ld - not closing\n",
+                    (long)ds, (long)dayStamp);
+    }
+    if (!ntpSynced) return;
+    dayStamp = ds;
+    saveCounters();
+    return;
+  }
+
+  static int32_t announced = 0;
+  if (announced != dayStamp) {
+    announced = dayStamp;
+    Serial.printf("[day] rollover %ld -> %ld, harvest %.1f Wh\n",
+                  (long)dayStamp, (long)ds, harvestWhToday());
+  }
 
   // 1. durable record first. netTask picks it up from here whenever
   //    the network allows, so an outage cannot lose the day.
-  appendDailyRow(dayStamp);
+  //    Patch 7: if the flash lock is busy nothing below has run yet;
+  //    loop() calls again on its next pass (rollRetry), well inside
+  //    the 10 s granularity this check always had.
+  if (!appendDailyRow(dayStamp)) { rollRetry = true; return; }
+  rollRetry = false;
 
   // 2. score the finished day against the label that was issued for
   //    it, BEFORE the history store moves on. Display-only: this
@@ -1585,12 +2334,20 @@ static bool syncOneDay() {
   FS_UNLOCK();
 
   if (!bestStamp) return false;
-  if (!pushDailyFor(bestStamp, chg, dis, har, peak,
-                    (uint8_t)minSoc, (uint32_t)utilMin, true)) return false;
+  // Patch 8: a row with no energy at all is an early close left by the
+  // old UTC-before-Wi-Fi bug (a real day always draws something). Never
+  // let it overwrite the cloud row, which may hold the repaired total.
+  const bool emptyRow = chg < 1.0f && dis < 1.0f;
+  if (emptyRow) {
+    Serial.printf("[day] %ld: empty local row (old early close) - cloud row left as is\n", (long)bestStamp);
+  } else if (!pushDailyFor(bestStamp, chg, dis, har, peak,
+                           (uint8_t)minSoc, (uint32_t)utilMin, true)) {
+    return false;
+  }
 
   daySynced = bestStamp;
   prefs.putInt("dsyn", daySynced);
-  Serial.printf("[day] %ld synced to Firebase\n", (long)bestStamp);
+  if (!emptyRow) Serial.printf("[day] %ld synced to Firebase\n", (long)bestStamp);
   return true;
 }
 
@@ -1606,65 +2363,232 @@ static void syncPendingDaily() {
 }
 
 // ============================================================
-//  SECTION 11 - BULK UPLOAD (history backlog)
+//  SECTION 11 - QUEUE SERVICE AND DIRECT UPLOAD  (netTask only)
+//
+//  Every call into QueueStore except append() is made from here,
+//  with fsLock held and released again before the next step.
 // ============================================================
-static void uploadTask() {
-  if (!fsOk || WiFi.status() != WL_CONNECTED) return;
-  if (!timeReady()) return;
 
-  String body = "{";
-  int n = 0;
-  size_t consumed = 0;
-
-  FS_LOCK();
-  File f = LittleFS.open(QUEUE_FILE, "r");
-  if (!f) { FS_UNLOCK(); return; }
-  size_t size = f.size();
-  if (queuePos > size) queuePos = size;
-  if (queuePos >= size) {
-    f.close();
-    if (size) resetQueue();
-    FS_UNLOCK();
+// Rebuild the /api/queue answer from the store. Caller holds fsLock.
+static void queueCacheBuild() {
+  if (xSemaphoreTake(qLock, pdMS_TO_TICKS(200)) != pdTRUE) return;
+  char* items = qCache + QCACHE_HDR;
+  const int itemsCap = QCACHE_CAP - QCACHE_HDR - QCACHE_TAIL;
+  int itemsLen = 0;
+  sp::QueueBatch& b = qCacheBatch;
+  if (!qstore.peek(b, QUEUE_BATCH, clockAdj, items, itemsCap, &itemsLen)) {
+    qCacheValid = false;
+    xSemaphoreGive(qLock);
     return;
   }
-  f.seek(queuePos);
-
-  while (f.available() && n < QUEUE_BATCH) {
-    String line = f.readStringUntil('\n');
-    consumed += line.length() + 1;
-    line.trim();
-    if (line.length() < 10) continue;
-    long ts = jsonLong(line, "t");
-    if (line.indexOf("\"approx\":true") >= 0 && clockAdj) {
-      ts += clockAdj;
-      line = withTs(line, ts);
-    }
-    if (ts < 1700000000L) continue;
-    char date[12]; dateString((time_t)ts, date);
-    if (n) body += ",";
-    body += "\"history/" + String(date) + "/" + String(ts) + "\":" + line;
-    n++;
+  queuePublish();
+  const QueueStat s = queueStatGet();
+  const int32_t oldest = b.items ? firstItemT(items, itemsLen) : 0;
+  queueSetOldest(oldest);
+  const time_t now = nowEpoch();
+  const float days = (oldest > 0 && now > oldest && timeReady()) ? (float)(now - oldest) / 86400.0f : 0.0f;
+  char hdr[QCACHE_HDR];
+  int h = snprintf(hdr, sizeof(hdr),
+    "{\"ok\":true,\"gen\":%lu,\"file\":%lu,\"legacy\":%s,\"from\":%lu,\"to\":%lu,"
+    "\"first\":%lu,\"last\":%lu,\"lines\":%u,\"count\":%u,\"seqFrom\":%lu,\"seqTo\":%lu,"
+    "\"queued\":%lu,\"bad\":%lu,\"days\":%.2f,\"clockAdj\":%ld,\"items\":[",
+    (unsigned long)b.gen, (unsigned long)b.fileId, b.legacy ? "true" : "false",
+    (unsigned long)b.from, (unsigned long)b.to, (unsigned long)b.from, (unsigned long)b.to,
+    (unsigned)b.lines, (unsigned)b.items, (unsigned long)b.seqFrom, (unsigned long)b.seqTo,
+    (unsigned long)s.queued, (unsigned long)s.bad, days, (long)clockAdj);
+  if (h <= 0 || h >= (int)sizeof(hdr)) { qCacheValid = false; xSemaphoreGive(qLock); return; }
+  memcpy(qCache, hdr, h);                       // never overlaps: h < QCACHE_HDR
+  memmove(qCache + h, items, itemsLen);
+  int n = h + itemsLen;
+  n += snprintf(qCache + n, QCACHE_CAP - n, "],\"q\":[");
+  bool first = true;
+  for (int i = 0; i < b.lines && n < QCACHE_CAP; i++) {
+    if (b.lineItem[i] < 0) continue;
+    n += snprintf(qCache + n, QCACHE_CAP - n, "%s%lu", first ? "" : ",", (unsigned long)b.lineQ[i]);
+    first = false;
   }
-  f.close();
+  if (n < QCACHE_CAP) n += snprintf(qCache + n, QCACHE_CAP - n, "]}");
+  qCacheValid = n > 0 && n < QCACHE_CAP;
+  qCacheLen = qCacheValid ? n : 0;
+  qCacheAppends = qAppends.load();
+  xSemaphoreGive(qLock);
+}
+
+// Caller holds fsLock.
+static void queueApplyAck() {
+  if (!qAckPending.load()) return;
+  const uint32_t badBefore = qstore.badCount();
+  const sp::QueueStore::Ack r =
+      qstore.ack(qAckBatch, qAckK, qAckReason, qAckN, (int64_t)nowEpoch());
+  if (r == sp::QueueStore::Ack::Busy) return;               // retried next pass
+  if (r == sp::QueueStore::Ack::Ok) {
+    const uint32_t bad = qstore.badCount() - badBefore;
+    if (bad) {
+      Serial.printf("[queue] POISON: %lu record(s) quarantined to " QUEUE_BAD_FILE
+                    " (total %lu)\n", (unsigned long)bad, (unsigned long)qstore.badCount());
+      netLogPush(EV_QUEUE_POISON, (int16_t)bad, (int32_t)qstore.badCount());
+      prefs.putUInt("qbad", qstore.badCount());
+    }
+  } else {
+    qAcksStale++;
+    Serial.println("[queue] acknowledged batch went stale before it was applied - "
+                   "it will be offered again (Firebase keys are idempotent)");
+    netLogPush(EV_ACK_STALE, 0, (int32_t)qAckBatch.from);
+  }
+  qAckPending = false;
+  queuePublish();
+}
+
+static uint32_t qMaintAt = 0;
+static uint32_t qJamGen = 0, qJamSince = 0;
+static bool     qJamLogged = false;
+
+// One pass of queue work. Returns true when maintenance has more
+// bounded steps to do, so netTask comes back in 20 ms instead of 100.
+static bool queueService(uint32_t now) {
+  if (!fsOk) return false;
+  const bool ackWaiting = qAckPending.load();
+  const QueueStat st = queueStatGet();
+  const bool maintDue = st.busy || now - qMaintAt >= 1000UL;
+  const bool rebuild = !qCacheValid ||
+                       (qCacheBatch.lines < QUEUE_BATCH && qAppends.load() != qCacheAppends);
+  if (!ackWaiting && !maintDue && !rebuild) return false;
+  if (xSemaphoreTake(fsLock, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+
+  bool more = false, changed = false;
+  if (ackWaiting) { queueApplyAck(); changed = true; }
+
+  if (maintDue && !qAckPending.load()) {
+    qMaintAt = now;
+    const uint32_t g = qstore.gen(), ds = qstore.downsampled(), dr = qstore.dropped(),
+                   mg = qstore.migrated(), io = qstore.ioErrors();
+    more = qstore.maintain((int64_t)nowEpoch());
+    if (qstore.downsampled() != ds) {
+      Serial.printf("[queue] over budget: oldest segment thinned to 1 in %u (%lu samples merged away, %lu queued)\n",
+                    (unsigned)QUEUE_KEEP_EVERY, (unsigned long)(qstore.downsampled() - ds),
+                    (unsigned long)qstore.queued());
+      netLogPush(EV_QUEUE_DOWNSAMPLE, (int16_t)(qstore.downsampled() - ds), (int32_t)qstore.queued());
+    }
+    if (qstore.dropped() != dr) {
+      Serial.printf("[queue] FULL even at 1 in %u: oldest segment dropped, %lu samples lost\n",
+                    (unsigned)QUEUE_KEEP_EVERY, (unsigned long)(qstore.dropped() - dr));
+      netLogPush(EV_QUEUE_DROP, 0, (int32_t)(qstore.dropped() - dr));
+    }
+    if (qstore.migrated() != mg) Serial.printf("[queue] legacy /queue.jsonl: one chunk moved into /q (%lu so far)\n",
+                                               (unsigned long)qstore.migrated());
+    if (qstore.ioErrors() != io) {
+      Serial.printf("[queue] flash I/O error (%lu total)\n", (unsigned long)qstore.ioErrors());
+      netLogPush(EV_QUEUE_IO, 0, (int32_t)qstore.ioErrors());
+    }
+    if (qstore.gen() != g) changed = true;
+    queuePublish();
+  }
+
+  if (changed || rebuild) queueCacheBuild();
+
+  // A batch made only of lines the firmware itself cannot send (torn
+  // or corrupt) is quarantined here, so no relay -- old or new -- can
+  // ever be stuck behind it.
+  if (qCacheValid && qCacheBatch.lines > 0 && qCacheBatch.items == 0 && !qAckPending.load()) {
+    sp::QueueBatch b = qCacheBatch;
+    const uint32_t badBefore = qstore.badCount();
+    if (qstore.ack(b, b.lines, nullptr, 0, (int64_t)nowEpoch()) == sp::QueueStore::Ack::Ok) {
+      const uint32_t bad = qstore.badCount() - badBefore;
+      Serial.printf("[queue] POISON: skipped %u unreadable line(s), %lu quarantined to " QUEUE_BAD_FILE "\n",
+                    (unsigned)b.lines, (unsigned long)bad);
+      if (bad) { netLogPush(EV_QUEUE_POISON, (int16_t)bad, (int32_t)qstore.badCount()); prefs.putUInt("qbad", qstore.badCount()); }
+      queueCacheBuild();
+    }
+  }
   FS_UNLOCK();
-  body += "}";
 
-  if (!consumed) return;
-  // Root-level multi-path PATCH: https://<host>/.json with a body of
-  // {"history/<date>/<ts>": {...}, ...}. The path is "/", not "" --
-  // see the normalisation note in fbRequest().
-  bool ok = n ? fbRequest("PATCH", "/", body) : true;
-  if (!ok) return;
+  // Jam detector: records waiting, Firebase reachable, and the head not
+  // moving for QUEUE_JAM_MS. Detection and a log line only.
+  const QueueStat s2 = queueStatGet();
+  const uint32_t okMs = cloudLastOkMs.load();
+  const uint32_t cloudAge = okMs ? now - okMs : 0xFFFFFFFFu;
+  if (s2.queued == 0 || s2.gen != qJamGen || cloudAge > 120000UL) {
+    qJamGen = s2.gen; qJamSince = now; qJamLogged = false;
+  } else if (!qJamLogged && now - qJamSince >= QUEUE_JAM_MS) {
+    qJamLogged = true;
+    Serial.printf("[queue] JAM? %lu records waiting, Firebase reachable, head unchanged for %lu min\n",
+                  (unsigned long)s2.queued, (unsigned long)((now - qJamSince) / 60000UL));
+    netLogPush(EV_QUEUE_JAM, 0, (int32_t)s2.queued);
+  }
+  return more;
+}
 
-  queuePos += consumed;
-  if (bufferedLines >= n) bufferedLines -= n; else bufferedLines = 0;
+// Hand an accepted acknowledgement to netTask. Caller holds qLock and
+// has checked that qCacheBatch is valid and no ack is pending.
+static void queueAckSubmit(uint16_t k, const uint8_t* reasons, uint16_t nItems) {
+  qAckBatch = qCacheBatch;
+  qAckK = k;
+  qAckN = nItems > sp::QB_MAX_LINES ? sp::QB_MAX_LINES : nItems;
+  memset(qAckReason, 0, sizeof(qAckReason));
+  if (reasons) memcpy(qAckReason, reasons, qAckN);
+  qCacheValid = false;                 // GET answers 503 until netTask rebuilt it
+  qAcksAccepted++;
+  qAckPending = true;                  // last: publishes the fields above
+}
 
-  FS_LOCK();
-  savePos();
-  if (queuePos >= QUEUE_COMPACT_BYTES) compactQueue();
-  FS_UNLOCK();
+// ---- direct upload: the device itself writes Firebase history ------
+// Patch 8: the only uploader (no PC relay any more).
+static char* directBody = nullptr;     // allocated on first use only
+static bool  directSingle = false;     // after a 400: one record per request
+#define DIRECT_BODY_CAP 3072      /* Patch 8: ~2.7 kB for a full 20-record batch; a fuller one is cut short and sent anyway */
 
-  if (n) Serial.printf("[queue] uploaded %d, %u still waiting\n", n, bufferedLines);
+static void uploadTask() {
+  if (!fsOk || !timeReady() || qAckPending.load()) return;
+  if (!directBody) { directBody = (char*)malloc(DIRECT_BODY_CAP); if (!directBody) return; }
+  if (xSemaphoreTake(qLock, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  if (!qCacheValid || qCacheBatch.items == 0) { xSemaphoreGive(qLock); return; }
+  const sp::QueueBatch b = qCacheBatch;
+  const char* p = strstr(qCache, "\"items\":[");
+  const char* end = strstr(qCache, "],\"q\":[");
+  int n = 0, included = 0;
+  if (p && end) {
+    p += 9;
+    n = snprintf(directBody, DIRECT_BODY_CAP, "{");
+    while (p < end && *p == '{' && included < (directSingle ? 1 : (int)b.items)) {
+      const char* close = (const char*)memchr(p, '}', end - p);
+      if (!close) break;
+      const int len = (int)(close - p) + 1;
+      long long t = 0;
+      if (!sp::qtext::fieldLong(p, len, "t", &t)) break;
+      char date[12]; dateString((time_t)t, date);
+      const int need = len + 40;
+      if (n + need + 2 >= DIRECT_BODY_CAP) break;
+      n += snprintf(directBody + n, DIRECT_BODY_CAP - n, "%s\"history/%s/%lld\":%.*s",
+                    included ? "," : "", date, t, len, p);
+      included++;
+      p = close + 1;
+      if (p < end && *p == ',') p++;
+    }
+    n += snprintf(directBody + n, DIRECT_BODY_CAP - n, "}");
+  }
+  xSemaphoreGive(qLock);
+  if (!included) return;
+
+  // lines to consume: up to and including the line of the last record sent
+  uint16_t k = 0;
+  for (uint16_t i = 0; i < b.lines; i++) if (b.lineItem[i] == included - 1) { k = i + 1; break; }
+  if (!k) return;
+
+  int code = 0;
+  const bool ok = fbRequest("PATCH", "/", directBody, &code);
+  uint8_t reasons[sp::QB_MAX_LINES] = {0};
+  if (!ok) {
+    if (code != 400) return;                           // transport or auth: retry later
+    if (!directSingle) { directSingle = true; Serial.println("[queue] Firebase rejected a batch (400) - retrying one record at a time"); return; }
+    reasons[0] = sp::QB_REJECTED;                      // this single record is the poison
+  } else if (directSingle) {
+    directSingle = false;
+  }
+  if (xSemaphoreTake(qLock, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  if (qCacheValid && !qAckPending.load() && qCacheBatch.gen == b.gen && qCacheBatch.from == b.from)
+    queueAckSubmit(k, reasons, (uint16_t)included);
+  xSemaphoreGive(qLock);
+  if (ok) Serial.printf("[queue] uploaded %d record(s) directly\n", included);
 }
 
 // ============================================================
@@ -2273,36 +3197,28 @@ static int32_t jsonArrDate(const String& body, int i) {
          d.substring(8, 10).toInt();
 }
 
-// One HTTPS GET on its own short-lived client. The Firebase session
-// object is deliberately not reused and not dropped -- requirement
-// 35: the upload path is untouched by anything in this module.
+// Forecasts share the radio and heap with Firebase.
 static bool weatherFetch() {
 #if !WEATHER_ENABLE
   return false;
 #else
-  if (WiFi.status() != WL_CONNECTED || !timeReady()) return false;
+  if (!wifiHasRoute() || !timeReady() || bleBusy) return false;
 
-  // PATCH 5 PART A. This fetch used to allocate a second mbedTLS
-  // context while the persistent Firebase one was still alive.
-  // Two contexts is ~90 kB against a heap that idles near 80 kB;
-  // the field unit recorded a minimum-ever free heap of 20.8 kB and
-  // then panicked whenever NimBLE or AsyncTCP asked for memory at
-  // the wrong moment.
-  //
-  // So: release the Firebase session for the duration. tlsEnsure()
-  // rebuilds it on the very next push -- that is its existing,
-  // designed behaviour, the same path it already takes on an idle
-  // timeout or a WiFi drop. No Firebase logic is modified.
-  tlsDrop("weather fetch needs the heap");
-
-  if (ESP.getFreeHeap() < WX_TLS_HEADROOM) {
-    Serial.printf("[wx] skipped, only %lu bytes free (need %lu)\n",
-                  (unsigned long)ESP.getFreeHeap(), (unsigned long)WX_TLS_HEADROOM);
+  // If the last handshake started below the forecast's heap requirement,
+  // closing its socket is unlikely to make enough space. Keep it alive.
+  uint32_t freeHeap = ESP.getFreeHeap();
+  bool firebaseConnected = tls && tls->connected();
+  uint32_t estimatedHeap = firebaseConnected && tlsConnectHeap > freeHeap
+                           ? tlsConnectHeap : freeHeap;
+  if (estimatedHeap < WX_TLS_HEADROOM) {
+    Serial.printf("[wx] skipped, forecast needs %lu bytes (estimated %lu available)\n",
+                  (unsigned long)WX_TLS_HEADROOM, (unsigned long)estimatedHeap);
     return false;
   }
-  // Never contend with the BLE link for the radio, and feed the
-  // watchdog around the two blocking calls below.
-  if (bleBusy) { Serial.println("[wx] deferred, BLE link coming up"); return false; }
+
+  // Release any Firebase client before opening the forecast TLS session.
+  tlsDrop("weather fetch needs the heap");
+  if (ESP.getFreeHeap() < WX_TLS_HEADROOM) return false;
   esp_task_wdt_reset();
 
   String url = String("https://") + WEATHER_HOST +
@@ -2316,6 +3232,7 @@ static bool weatherFetch() {
   if (!c) return false;
   c->setInsecure();                       // same posture as Firebase
   c->setTimeout(WEATHER_HTTP_TIMEOUT_MS / 1000);
+  c->setHandshakeTimeout((WEATHER_HTTP_TIMEOUT_MS + 999) / 1000);
 
   HTTPClient http;
   http.setTimeout(WEATHER_HTTP_TIMEOUT_MS);
@@ -2916,10 +3833,11 @@ static void sourceRestore() {
 // exists to prevent.
 static inline void relayCoil(int pin, bool energise) {
   if (pin < 0) return;
+  // The output latch must be writable before pinMode enables the driver.
 #if RELAY_ACTIVE_LOW
-  digitalWrite(pin, energise ? LOW : HIGH);
+  gpio_set_level(static_cast<gpio_num_t>(pin), energise ? LOW : HIGH);
 #else
-  digitalWrite(pin, energise ? HIGH : LOW);
+  gpio_set_level(static_cast<gpio_num_t>(pin), energise ? HIGH : LOW);
 #endif
 }
 
@@ -3378,13 +4296,6 @@ static void utilityAccounting() {
 //    protectionUpdate()  policy, 250 ms control tick
 //    buzzerTick()        output, every loop pass (~20 ms)
 // ============================================================
-// Warning: a gentle rising three-note chime. Meant to be noticed
-// without being alarming -- shutdown is still 3 SoC points away.
-static const Note MELODY_WARN[] = {
-  { 784, 140 }, {   0,  70 },      // G5
-  { 988, 140 }, {   0,  70 },      // B5
-  {1175, 220 }, {   0,   0 },      // D6
-};
 // Alarm: urgent triple beep, load has been disconnected.
 static const Note MELODY_ALARM[] = {
   {1568, 120 }, {   0,  80 },
@@ -3410,6 +4321,16 @@ static const Note MELODY_EMERG[] = {
   {   0, 200 }, {   0,   0 },
 };
 
+// Ascending C5, E5, G5 and C6 with a longer finish.
+static const Note MELODY_FULL[] = {
+  { 523, 100 }, { 0, 50 }, { 659, 100 }, { 0, 50 },
+  { 784, 140 }, { 0, 60 }, {1047, 300 }, { 0,  0 },
+};
+
+static bool fullCelebrating = false;
+static uint32_t fullCelebrationStart = 0;
+static uint32_t lastFullMelody = 0;
+
 static const Note* melody     = nullptr;
 static uint8_t     melodyLen  = 0;
 static uint8_t     melodyIdx  = 0;
@@ -3418,10 +4339,15 @@ static uint32_t    lastMelody = 0;
 
 static void buzzerOutput(uint16_t freq) {
   if (BUZZER_PIN < 0) return;
-  if (freq == 0) ledcWrite(BUZZER_LEDC_CH, 0);
-  else {
-    ledcWriteTone(BUZZER_LEDC_CH, freq);
-    ledcWrite(BUZZER_LEDC_CH, BUZZER_DUTY);
+  if (freq == 0) {
+    ledcWriteTone(BUZZER_PIN, 0);
+  } else {
+    // ledcWriteTone(pin, freq) forces 10-bit PWM for nonzero tones.
+    if (ledcChangeFrequency(BUZZER_PIN, freq, BUZZER_LEDC_RES)) {
+      ledcWrite(BUZZER_PIN, BUZZER_DUTY);
+    } else {
+      ledcWrite(BUZZER_PIN, 0);
+    }
   }
 }
 
@@ -3430,40 +4356,47 @@ static void melodyStart(const Note* m, uint8_t len) {
   melodyLen = len;
   melodyIdx = 0;
   noteUntil = millis();
-  lastMelody = millis();
 }
 
-// ---- policy: runs on the 250 ms control tick ----
-//
-// Decides the two protection states from SoC. Hysteresis of
-// SOC_ALARM_HYST on both thresholds, so a pack sitting exactly on
-// 35% or 38% cannot chatter the load relay or stutter the buzzer.
-//
-//   SoC >  38          silent
-//   SoC <= 38          warning melody
-//   SoC <= 35          load relay opens, alarm melody
-//   recover at +2 points above each threshold
-static void protectionUpdate() {
-  BmsData b = bmsGet();
+static void fullBatteryUpdate(const BmsData& b) {
+  static int previousSoc = -1;
+  static bool armed = false;
 
-  if (!bmsFresh()) {
-    // Never act on a stale reading. Once the link has been gone
-    // long enough to be called lost, silence the alarm too --
-    // the load relay stays as-is until real data returns.
-    if (bmsLost() && buzzMode != BUZZ_SILENT) {
-      emergAlarm = false;            // no data = no basis to alarm
-      buzzMode = BUZZ_SILENT;
-      melody = nullptr;
-      buzzerOutput(0);
-    }
-    return;
+  // A rejected reading can leave socStableVal holding an older value.
+  // Only use a fresh snapshot that agrees with the validator.
+  uint32_t now = millis();
+  if (!bmsSnapshotFresh(b) || socStableVal < SOC_VALID_MIN || b.soc != socStableVal) return;
+
+  if (previousSoc < 0) {
+    armed = socStableVal < 100;
+  } else if (socStableVal < FULL_BATTERY_REARM_SOC) {
+    armed = true;
+  } else if (armed && previousSoc < 100 && socStableVal == 100) {
+    armed = false;
+    fullCelebrating = true;
+    fullCelebrationStart = now;
+    lastFullMelody = now - FULL_BATTERY_MELODY_REPEAT_MS;
   }
+  previousSoc = socStableVal;
+}
 
-  // v7: the VALIDATED SoC (config.h 8j). Every threshold and every
-  // hysteresis band below is unchanged; this only stops one corrupt
-  // frame from shedding the load or sounding the emergency siren.
-  if (socStableVal < 0) return;
-  int soc = socStableVal;
+static uint32_t buzzerPeriod(BuzzTone tone) {
+  switch (tone) {
+    case BUZZ_EMERG: return BUZZER_EMERG_PERIOD_MS;
+    case BUZZ_NIGHT: return NIGHT_ALARM_REPEAT_MS;
+    case BUZZ_ALARM: return BUZZER_ALARM_PERIOD_MS;
+    default:         return 0;
+  }
+}
+
+// The relay and night display keep their own latches. All audible
+// protection alerts require a fresh measurement of actual discharge.
+static void protectionUpdate(const BmsData& b) {
+  const int soc = socStableVal;
+  const bool haveSoc = bmsSnapshotFresh(b) && soc >= 0;
+  const bool packDischarging = haveSoc && isfinite(b.packW) &&
+                               b.packW <= -BUZZER_DISCHARGE_MIN_W &&
+                               isfinite(b.packI) && b.packI < -CURRENT_DEADBAND;
 
   // PART D. The ONLY automatic load trip. No time of day, no
   // schedule, no mode: it applies in normal operation and in travel
@@ -3473,13 +4406,13 @@ static void protectionUpdate() {
   // ago at 18%, but the utility ITSELF is absent, so the inverter is
   // carrying the house off a nearly flat battery. Shedding the
   // discretionary circuit is the last thing left to do.
-  if (loadCut) {
+  if (haveSoc && loadCut) {
     if (soc >= LOAD_CUT_SOC + LOAD_CUT_HYST) {
       loadCut = false;
       Serial.printf("[prot] SoC %d%%, load restored (above %d%%)\n",
                     soc, LOAD_CUT_SOC + LOAD_CUT_HYST);
     }
-  } else if (soc <= LOAD_CUT_SOC) {
+  } else if (haveSoc && soc <= LOAD_CUT_SOC) {
     loadCut = true;
     Serial.printf("[prot] SoC %d%%, LOAD SHED (at or below %d%%)\n", soc, LOAD_CUT_SOC);
   }
@@ -3498,15 +4431,14 @@ static void protectionUpdate() {
   // battery is being consumed, whatever the relay believes, and it
   // is equally good at NOT firing when CEB genuinely has the house
   // (then the pack simply is not discharging).
-  bool packDraining = b.packI < -CURRENT_DEADBAND;
   if (emergAlarm) {
     // re-arm only once the pack is genuinely out of danger
-    if (soc >= SOC_EMERGENCY + SOC_ALARM_HYST || !packDraining) {
+    if (soc >= SOC_EMERGENCY + SOC_ALARM_HYST || !packDischarging) {
       emergAlarm = false;
       Serial.printf("[prot] emergency cleared (soc %d%%, %s)\n",
-                    soc, packDraining ? "still on pack" : "pack no longer discharging");
+                    soc, packDischarging ? "still on pack" : "discharge stopped or BMS data unavailable");
     }
-  } else if (soc <= SOC_EMERGENCY && packDraining) {
+  } else if (soc <= SOC_EMERGENCY && packDischarging) {
     emergAlarm = true;
     Serial.printf("[prot] EMERGENCY: soc %d%% and the pack is supplying %.0f W\n",
                   soc, -b.packW);
@@ -3521,6 +4453,10 @@ static void protectionUpdate() {
   // SoC is under the threshold, and clears on any of: the pack
   // recovering past the hysteresis band, an acknowledge from the
   // dashboard, or NIGHT_ALARM_END_HOUR.
+  if (nightAlarm && nightAcked) {
+    nightAlarm = false;
+    Serial.println("[night] acknowledged from the dashboard");
+  }
   {
     struct tm t;
     if (localNow(&t)) {
@@ -3535,18 +4471,14 @@ static void protectionUpdate() {
         if (!inWindow) {
           nightAlarm = false;
           Serial.println("[night] window closed, alarm cleared");
-        } else if (soc >= NIGHT_SOC_WARN + NIGHT_SOC_HYST) {
+        } else if (haveSoc && soc >= NIGHT_SOC_WARN + NIGHT_SOC_HYST) {
           nightAlarm = false;
           Serial.printf("[night] pack recovered to %d%%, alarm cleared\n", soc);
-        } else if (nightAcked) {
-          nightAlarm = false;
-          Serial.println("[night] acknowledged from the dashboard");
         }
-      } else if (inWindow && nowMin >= armMin && nightArmDay != today &&
+      } else if (haveSoc && inWindow && nowMin >= armMin && nightArmDay != today &&
                  !nightAcked && soc < NIGHT_SOC_WARN) {
         nightAlarm  = true;
         nightArmDay = today;
-        nightNextMs = 0;
         Serial.printf("[night] %02d:%02d pack at %d%% (below %d%%) - TURN OFF INVERTER\n",
                       t.tm_hour, t.tm_min, soc, NIGHT_SOC_WARN);
       }
@@ -3555,26 +4487,20 @@ static void protectionUpdate() {
     }
   }
 
-  BuzzTone want;
-  if (emergAlarm)                    want = BUZZ_EMERG;
-  else if (loadCut)                  want = BUZZ_ALARM;
-  // Below the two protection tones on purpose: a disconnected load
-  // is a louder fact than a forecast about tonight.
-  else if (nightAlarm)               want = BUZZ_NIGHT;
-  else if (soc <= SOC_BUZZER_WARN)   want = BUZZ_WARN;
-  else if (buzzMode != BUZZ_SILENT && buzzMode != BUZZ_EMERG &&
-           soc < SOC_BUZZER_WARN + SOC_ALARM_HYST) want = buzzMode;
-  else                               want = BUZZ_SILENT;
+  BuzzTone want = BUZZ_SILENT;
+  if (packDischarging) {
+    if (emergAlarm)      want = BUZZ_EMERG;
+    else if (loadCut)    want = BUZZ_ALARM;
+    else if (nightAlarm) want = BUZZ_NIGHT;
+  }
 
   if (want != buzzMode) {
+    melody = nullptr;
+    buzzerOutput(0);
     buzzMode = want;
-    lastMelody = 0;                  // sound the new state at once
-    if (want == BUZZ_SILENT) { melody = nullptr; buzzerOutput(0); }
-    Serial.printf("[buzz] %s (soc %d%%)\n",
-                  want == BUZZ_EMERG ? "EMERGENCY" :
-                  want == BUZZ_NIGHT ? "night low pack" :
-                  want == BUZZ_ALARM ? "ALARM" :
-                  want == BUZZ_WARN  ? "warn" : "silent", soc);
+    lastMelody = millis() - buzzerPeriod(want);
+    Serial.printf("[buzz] mode=%u, soc=%d%%, pack=%.1f W / %.2f A\n",
+                  (unsigned)want, soc, b.packW, b.packI);
   }
 }
 
@@ -3586,22 +4512,29 @@ static void protectionUpdate() {
 static void buzzerTick() {
   uint32_t now = millis();
 
+  if (fullCelebrating && now - fullCelebrationStart >= FULL_BATTERY_CELEBRATION_MS) {
+    fullCelebrating = false;
+  }
+  if (melody == MELODY_FULL && (!fullCelebrating || buzzMode != BUZZ_SILENT)) {
+    melody = nullptr;
+    buzzerOutput(0);
+  }
+
   // start the next repetition when the gap has elapsed
   if (buzzMode != BUZZ_SILENT && !melody) {
-    uint32_t period = (buzzMode == BUZZ_EMERG) ? BUZZER_EMERG_PERIOD_MS
-                    : (buzzMode == BUZZ_NIGHT) ? NIGHT_ALARM_REPEAT_MS
-                    : (buzzMode == BUZZ_ALARM) ? BUZZER_ALARM_PERIOD_MS
-                                              : BUZZER_WARN_PERIOD_MS;
-    if (now - lastMelody >= period) {
+    if (now - lastMelody >= buzzerPeriod(buzzMode)) {
       if (buzzMode == BUZZ_EMERG)
         melodyStart(MELODY_EMERG, sizeof(MELODY_EMERG) / sizeof(Note));
       else if (buzzMode == BUZZ_NIGHT)
         melodyStart(MELODY_NIGHT, sizeof(MELODY_NIGHT) / sizeof(Note));
       else if (buzzMode == BUZZ_ALARM)
         melodyStart(MELODY_ALARM, sizeof(MELODY_ALARM) / sizeof(Note));
-      else
-        melodyStart(MELODY_WARN, sizeof(MELODY_WARN) / sizeof(Note));
+      lastMelody = now;
     }
+  } else if (buzzMode == BUZZ_SILENT && !melody && fullCelebrating &&
+             now - lastFullMelody >= FULL_BATTERY_MELODY_REPEAT_MS) {
+    melodyStart(MELODY_FULL, sizeof(MELODY_FULL) / sizeof(Note));
+    lastFullMelody = now;
   }
 
   // advance one step at a time, never waiting
@@ -3624,8 +4557,8 @@ static void buzzerTick() {
 //  The load relay is NORMALLY CLOSED and travelTask() is its only
 //  writer. Precedence, highest first:
 //
-//    1. LOAD_CUT_SOC (10%)  the one automatic trip, both modes
-//    2. travel schedule     18:15-23:30 while the switch is closed
+//    1. LOAD_CUT_SOC  the one automatic trip, both modes
+//    2. travel lights       18:15-23:30 or temporary PIR hold while closed
 //    3. LIGHT_ON / OFF      the dashboard override
 //    4. LIGHT_AUTO          normal mode: lights simply available
 //
@@ -3700,7 +4633,97 @@ static bool travelSwitchClosed() {
 #endif
 }
 
-static void travelTask() {
+// ---- Patch 8: remote override state, persisted so a restart resumes ----
+// Written only on an event (a switch edge, a command, an expiry), never
+// periodically, so the NVS cost is a handful of writes a day.
+static void houseSave() {
+  prefs.putUChar("htm", travelMode ? 1 : 0);
+  prefs.putString("hses", travelSession);
+  prefs.putUChar("hov", travelOverride);
+  prefs.putLong64("hou", travelOverrideUntil);
+  prefs.putString("hcid", houseCmdId);
+  prefs.putString("hcst", houseCmdStatus);
+}
+
+static void houseNewSession(const char* why) {
+  snprintf(travelSession, sizeof(travelSession), "%08lx%08lx",
+           (unsigned long)esp_random(), (unsigned long)esp_random());
+  travelOverride = 0;
+  travelOverrideUntil = 0;
+  Serial.printf("[house] new travel session (%s)\n", why);
+}
+
+// setup(), after the travel switch has been read. The same session and
+// any override still in force survive a restart; a switch that moved
+// while the board was off starts a fresh session (old web requests die).
+static void houseLoad(bool nvsOk) {
+  if (nvsOk) {
+    const uint8_t savedTravel = prefs.getUChar("htm", 255);
+    prefs.getString("hses", travelSession, sizeof(travelSession));
+    travelOverride = prefs.getUChar("hov", 0);
+    travelOverrideUntil = prefs.getLong64("hou", 0);
+    prefs.getString("hcid", houseCmdId, sizeof(houseCmdId));
+    if (!prefs.getString("hcst", houseCmdStatus, sizeof(houseCmdStatus))) strlcpy(houseCmdStatus, "idle", sizeof(houseCmdStatus));
+    if (travelOverride > 2) travelOverride = 0;
+    const bool sessionOk = strlen(travelSession) == 16;
+    if (!sessionOk || savedTravel != (travelMode ? 1 : 0)) {
+      houseNewSession(!sessionOk ? "first boot" : "travel switch moved while powered off");
+      houseSave();
+    } else if (travelOverride) {
+      Serial.printf("[house] resumed: lights %s override until epoch %lld\n",
+                    travelOverride == 1 ? "ON" : "OFF", (long long)travelOverrideUntil);
+    }
+  } else {
+    houseNewSession("NVS unavailable");
+  }
+  houseCmdQ = xQueueCreate(1, sizeof(sp::HouseCommand));
+}
+
+// loopTask: one command from netTask, decided here by the relay's owner.
+static void houseCommandTick(bool haveTime, const struct tm& tmv) {
+  sp::HouseCommand c;
+  if (!houseCmdQ || xQueueReceive(houseCmdQ, &c, 0) != pdTRUE) return;
+  sp::HouseInputs in;
+  in.travel   = travelMode;
+  in.haveTime = haveTime && timeReady();
+  in.bmsOk    = bmsFresh() && socStableVal >= 0;
+  in.loadCut  = loadCut;
+  in.nowMs    = (int64_t)nowEpoch() * 1000;
+  in.session  = travelSession;
+  in.lastId   = houseCmdId;
+  in.maxAgeS  = HOUSE_COMMAND_MAX_AGE_S;
+  const sp::HouseVerdict v = sp::houseDecide(c, in);
+  if (v == sp::HV_DUPLICATE) return;                 // e.g. re-read after a restart
+  if (v == sp::HV_APPLIED) {
+    travelOverride = (uint8_t)c.mode;
+    travelOverrideUntil = c.mode == 0 ? 0 :
+      (int64_t)nowEpoch() + sp::houseSecondsToEvent(tmv.tm_hour * 60 + tmv.tm_min, tmv.tm_sec,
+                                                     travelLightsOnMinute(), travelLightsOffMinute());
+  }
+  strlcpy(houseCmdId, c.id, sizeof(houseCmdId));
+  strlcpy(houseCmdStatus, sp::houseVerdictText(v), sizeof(houseCmdStatus));
+  houseSave();
+  livePushSoon = true;
+  Serial.printf("[house] web command %s: %s -> %s\n", c.id,
+                c.mode == 1 ? "lights ON" : c.mode == 2 ? "lights OFF" : "back to schedule",
+                houseCmdStatus);
+}
+
+static void travelTask(bool initialiseRelay) {
+  if (initialiseRelay) {
+    if (RELAY_LOAD_PIN >= 0) {
+      // DE-energised, before and after the driver is enabled. On this
+      // normally-closed contact that means the lights come up ON and
+      // the coil is never pulsed -- the level is written into the
+      // latch first, so enabling the output cannot produce an edge.
+      relayCoil(RELAY_LOAD_PIN, false);
+      pinMode(RELAY_LOAD_PIN, OUTPUT);
+      relayCoil(RELAY_LOAD_PIN, false);
+      lightOn = true;                  // the contact state we just made
+    }
+    return;
+  }
+
   // ---- PART E: the physical switch is the ONLY way in or out ----
   static int lastRaw = -1;
   static uint32_t lastEdge = 0;
@@ -3718,7 +4741,16 @@ static void travelTask() {
       } else {
         lightMode = lightModeBeforeTravel;
       }
+      portENTER_CRITICAL(&pirMux);
       travelMode = closed;
+      if (!closed) pirActive = false;
+      portEXIT_CRITICAL(&pirMux);
+      // Patch 8: every switch edge ends any web override and starts a new
+      // session, so a request made for the old one can never apply.
+      houseNewSession(closed ? "travel mode ON" : "travel mode OFF");
+      houseSave();
+      // Patch 7: travel mode no longer pokes Wi-Fi. NetSupervisor watches
+      // the link continuously, so there is nothing to ask for here.
       Serial.printf("[travel] %s at %02d:%02d%s\n",
                     travelMode ? "ON - lights follow the evening schedule"
                                : "OFF - manual control restored",
@@ -3731,23 +4763,38 @@ static void travelTask() {
   struct tm tmv;
   bool haveTime = localNow(&tmv);
 
+  // Patch 8: a web override ends at the next scheduled event.
+  if (travelOverride && haveTime && timeReady() && (int64_t)nowEpoch() >= travelOverrideUntil) {
+    travelOverride = 0;
+    travelOverrideUntil = 0;
+    houseSave();
+    livePushSoon = true;
+    Serial.println("[house] web override ended - travel schedule resumed");
+  }
+  houseCommandTick(haveTime, tmv);
+
   // Precedence, lowest first, so each guard below can only subtract.
   bool want;
   const char* why = "";
   if (travelMode) {
-    if (haveTime) {
-      want = travelWindow(tmv);
-    } else {
-      // PART E. No guessing and no sunset estimate: without a valid
-      // clock the schedule is unknowable, so the lights stay off and
-      // it is logged. Guessing would leave an empty house lit at
-      // random hours, which is worse than dark.
-      want = false;
+    portENTER_CRITICAL(&pirMux);
+    if (pirActive && millis() - pirMotionMs >= PIR_LIGHT_HOLD_MS) pirActive = false;
+    const bool pirHold = pirActive;
+    portEXIT_CRITICAL(&pirMux);
+
+    const bool scheduled = haveTime && travelWindow(tmv);
+    // The override counts only with a valid clock (its end is a time).
+    const int ovr = haveTime ? travelOverride : 0;
+    want = sp::houseTravelWant(scheduled, pirHold, ovr, false);   // loadCut below
+    if (pirHold && !scheduled) why = " (PIR hold)";
+    if (ovr == 1) why = " (web app: ON until the next schedule change)";
+    if (ovr == 2) why = " (web app: OFF until the next schedule change)";
+    if (!haveTime && !pirHold) {
       why = " (travel mode, no valid clock)";
       static uint32_t lastGripe = 0;
       if (millis() - lastGripe > 60000UL) {
         lastGripe = millis();
-        Serial.println("[travel] RTC not valid - schedule unknown, lights held OFF");
+        Serial.println("[travel] RTC not valid - schedule paused");
       }
     }
   } else if (lightMode == LIGHT_ON)  {
@@ -3763,7 +4810,7 @@ static void travelTask() {
 
   // PART D. The one automatic trip, above everything including the
   // travel schedule and any manual selection.
-  if (loadCut) { want = false; why = " (pack below 10%, load shed)"; }
+  if (loadCut) { want = false; why = " (low-battery cutoff active)"; }
 
   if (want != lightOn) {
     lightOn = want;
@@ -4144,77 +5191,44 @@ static void oledDrawLane(float watts, bool fresh) {
   }
 }
 
-// ---- region B: live power --------------------------------------
-//
-// The value and its direction both come from b.packW -- the same
-// signed pack power the controller and the dashboard use. There is
-// no second power calculation here, and no threshold of this
-// module's own beyond the idle deadband.
-// PART F. Watts and amps, separated by a short vertical rule:
-//
-//     124 W | 10.4 A
-//
-// Both values come from the SAME bmsGet() snapshot the controller
-// uses. Current is b.packI straight from the BMS -- it is NOT
-// derived from power, and there is no second calculation anywhere.
-// Magnitude only: the arrow lane already carries the direction.
-//
-// The layout is measured at runtime and must fit OLED_A_W. If it
-// does not, the amps lose their decimal first, then the separator
-// padding tightens. The font is never shrunk and the arrow lane is
-// never encroached on -- those are the two things that must not
-// degrade, so they are the two things this will not trade away.
-static void oledDrawPower(float watts, float amps, bool fresh) {
-  char vw[12], va[12];
+// ---- region B: live power and current --------------------------
 
-  if (!fresh) {
-    snprintf(vw, sizeof(vw), "-- W");
-  } else if (watts > -OLED_IDLE_W && watts < OLED_IDLE_W) {
-    snprintf(vw, sizeof(vw), "0 W");
+static void oledDrawPowerField(float value, float deadband, char unit,
+                               int decimals, int16_t x, int16_t width, bool fresh) {
+  char label[24];
+  if (!fresh || !isfinite(value)) {
+    snprintf(label, sizeof(label), "-- %c", unit);
   } else {
-    // Rounded, never truncated: 184.73 W must read as 185 W.
-    snprintf(vw, sizeof(vw), "%d W", (int)((watts < 0 ? -watts : watts) + 0.5f));
+    float magnitude = fabsf(value);
+    if (magnitude < deadband) magnitude = 0;
+    snprintf(label, sizeof(label), "%.*f %c", magnitude == 0 ? 0 : decimals, magnitude, unit);
   }
-
-  float a = amps < 0 ? -amps : amps;
-  bool decimal = a < 10.0f;                 // 4.2 A, but 12 A
-  auto fmtA = [&](bool withDecimal) {
-    if (!fresh)                 snprintf(va, sizeof(va), "-- A");
-    else if (a < OLED_B_IDLE_A) snprintf(va, sizeof(va), "0 A");
-    else if (withDecimal)       snprintf(va, sizeof(va), "%.1f A", a);
-    else                        snprintf(va, sizeof(va), "%d A", (int)(a + 0.5f));
-  };
-  fmtA(decimal);
 
   u8g2.setFont(FONT_TXT);
-  int16_t pad = OLED_B_SEP_PAD;
-  int16_t ww = (int16_t)u8g2.getStrWidth(vw);
-  int16_t wa = (int16_t)u8g2.getStrWidth(va);
-  int16_t total = OLED_B_X + ww + pad + 1 + pad + wa;
-
-  // Degrade in the stated order, and only as far as needed.
-  if (total > OLED_A_W && decimal) {
-    decimal = false; fmtA(false);
-    wa = (int16_t)u8g2.getStrWidth(va);
-    total = OLED_B_X + ww + pad + 1 + pad + wa;
+  int16_t textWidth = (int16_t)u8g2.getStrWidth(label);
+  if (textWidth > width) {
+    u8g2.setFont(FONT_SMALL);
+    textWidth = (int16_t)u8g2.getStrWidth(label);
   }
-  while (total > OLED_A_W && pad > 1) {
-    pad--;
-    total = OLED_B_X + ww + pad + 1 + pad + wa;
+  if (textWidth > width) {
+    snprintf(label, sizeof(label), "%.1e %c", fabsf(value), unit);
+    textWidth = (int16_t)u8g2.getStrWidth(label);
   }
-
-  u8g2.drawStr(OLED_B_X, OLED_B_BASELINE, vw);
-  int16_t sepX = OLED_B_X + ww + pad;
-  if (total <= OLED_A_W) {
-    // The rule sits on the text's own cap height, not the row's.
-    u8g2.drawVLine(sepX, OLED_B_BASELINE - OLED_B_SEP_H + 1, OLED_B_SEP_H);
-    u8g2.drawStr(sepX + 1 + pad, OLED_B_BASELINE, va);
+  if (textWidth <= width) {
+    u8g2.setClipWindow(x, OLED_B_Y0, x + width, OLED_B_Y1 + 1);
+    u8g2.drawStr(x + (width - textWidth) / 2, OLED_B_BASELINE, label);
+    u8g2.setMaxClipWindow();
   }
-  // If it still does not fit -- which the layout test says cannot
-  // happen -- the watts alone are drawn and the lane stays clean.
 }
 
-// ---- region A: the three screens -------------------------------
+static void oledDrawPower(float watts, float amps, bool fresh) {
+  u8g2.drawVLine(OLED_B_SEP_X, OLED_B_BASELINE - OLED_B_SEP_H + 1, OLED_B_SEP_H);
+  oledDrawPowerField(watts, OLED_IDLE_W, 'W', 0, OLED_A_X0, OLED_B_SEP_X - OLED_A_X0, fresh);
+  oledDrawPowerField(amps, OLED_B_IDLE_A, 'A', 1, OLED_B_SEP_X + 1,
+                     OLED_LANE_DIVIDER_X - OLED_B_SEP_X - 1, fresh);
+}
+
+// ---- region A: top screens -------------------------------------
 
 // SoC. Digits plus a percent sign, nothing else. The two are
 // measured at runtime and centred as ONE block, so the pair is
@@ -4288,18 +5302,12 @@ static void oledScreenSoc() {
   u8g2.drawStr(x + dw + OLED_SOC_GAP, OLED_SOC_BASELINE, "%");
 }
 
-// The single word the house is running on. Read straight from the
-// authoritative committed relay state -- never inferred from SoC,
-// PV or the time.
-static void oledScreenSrc() {
-  aCentre(FONT_SRC, srcActual == SRC_UTILITY ? "CEB" : "Pack", 36);
-  // PART H. Only this screen, only while the switch is closed, and
-  // inside the existing top area -- no new screen, no retiming.
-  if (travelMode) {
-    u8g2.setFont(FONT_SMALL);
-    int16_t w = (int16_t)u8g2.getStrWidth("TRAVEL");
-    u8g2.drawStr(OLED_A_X0 + (OLED_A_W - w) / 2, 46, "TRAVEL");
-  }
+// Display CEB when the relay selects utility or a fresh power reading
+// puts the pack in the same idle band as the arrow lane.
+static void oledScreenTravel() {
+  aCentre(FONT_SRC, "TRAVEL", 20);
+  aCentre(FONT_SRC, "MODE", 39);
+  aCentre(FONT_TXT, "ACTIVE", 49);
 }
 
 // Weather: 28x28 icon on the left, condition text on the right,
@@ -4436,12 +5444,11 @@ static uint32_t   oledNextFrame = 0;
 static bool       oledFirst  = true;
 static uint8_t    oledStep   = 0;     // index into the active cycle
 
-// The four cycles (config.h 8i). SoC appears TWICE in every one and
-// stays the dominant screen; the new screens were inserted, nothing
-// existing was retimed.
-static const OledScreen CYC_DAY[]   = { OS_SOC, OS_SRC, OS_WX,  OS_SOC, OS_ETA };
-static const OledScreen CYC_EVE[]   = { OS_SOC, OS_SRC, OS_TOM, OS_SOC, OS_ETA };
-static const OledScreen CYC_PLAIN[] = { OS_SOC, OS_SRC,         OS_SOC, OS_ETA };
+// Normal cycles repeat SoC. Travel mode has its own shorter cycle.
+static const OledScreen CYC_TRAVEL[] = { OS_SOC, OS_TRAVEL };
+static const OledScreen CYC_DAY[]   = { OS_SOC, OS_WX, OS_SOC, OS_ETA };
+static const OledScreen CYC_EVE[]   = { OS_SOC, OS_TOM, OS_SOC, OS_ETA };
+static const OledScreen CYC_PLAIN[] = { OS_SOC, OS_ETA };
 
 // Is the weather screen allowed right now? 06:00-14:00 local, and
 // only when something can actually justify a label.
@@ -4463,7 +5470,7 @@ static bool oledTomorrowDue() {
 
 static uint32_t oledScreenMs(OledScreen s) {
   switch (s) {
-    case OS_SRC: return OLED_SRC_MS;
+    case OS_TRAVEL: return OLED_TRAVEL_MS;
     case OS_WX:  return OLED_WX_MS;
     case OS_ETA: return OLED_ETA_MS;
     case OS_TOM: return OLED_TOM_MS;
@@ -4475,13 +5482,18 @@ static uint32_t oledScreenMs(OledScreen s) {
 static bool oledScreenReady(OledScreen s) {
   if (s == OS_WX)  return oledWeatherDue();
   if (s == OS_TOM) return oledTomorrowDue();
-  return true;                          // SoC, source and ETA always have a state
+  return true;                          // SoC, travel and ETA have a state
 }
 
 // Which cycle applies right now. Without a clock there is no window,
 // so fall back to the plain one -- it contains only screens that do
 // not depend on the time of day.
 static void oledCycle(const OledScreen** out, uint8_t* n) {
+  if (travelMode) {
+    *out = CYC_TRAVEL;
+    *n = sizeof(CYC_TRAVEL) / sizeof(CYC_TRAVEL[0]);
+    return;
+  }
   struct tm t;
   if (localNow(&t)) {
     int h = t.tm_hour;
@@ -4564,27 +5576,39 @@ static void oledTick() {
   if (!oledFirst && (int32_t)(now - oledNextFrame) < 0) return;
   oledNextFrame = now + OLED_FRAME_MS;
 
-  if (oledFirst) { oledUntil = now + oledScreenMs(oledScreen); oledFirst = false; }
-  else if ((int32_t)(now - oledUntil) >= 0) oledAdvance(now);
+  static bool wasTravel = false;
+  const bool isTravel = travelMode;
+  if (oledFirst || isTravel != wasTravel) {
+    // Show the travel status immediately, or restart the normal cycle at SoC.
+    oledStep = isTravel ? 1 : 0;
+    oledScreen = isTravel ? OS_TRAVEL : OS_SOC;
+    oledUntil = now + oledScreenMs(oledScreen);
+    oledFirst = false;
+    wasTravel = isTravel;
+  } else if ((int32_t)(now - oledUntil) >= 0) {
+    oledAdvance(now);
+  }
 
   oledArrowPos = (uint8_t)((oledArrowPos + OLED_ARROW_STEP) % OLED_ARROW_WRAP);
 
   BmsData b = bmsGet();
-  bool fresh = bmsFresh();
+  bool fresh = bmsSnapshotFresh(b);
 
   u8g2.clearBuffer();
 
+  u8g2.setClipWindow(OLED_A_X0, OLED_A_Y0, OLED_A_X1 + 1, OLED_A_Y1 + 1);
   switch (oledScreen) {                        // region A
-    case OS_SRC: oledScreenSrc(); break;
+    case OS_TRAVEL: oledScreenTravel(); break;
     case OS_WX:  oledScreenWx();  break;
     case OS_ETA: oledScreenEta(); break;
     case OS_TOM: oledScreenTom(); break;
     default:     oledScreenSoc(); break;
   }
 
-  // The only chrome left: a short rule under the top area. No outer
-  // border, no box around the power row, no divider beside the lane.
+  u8g2.setMaxClipWindow();
+
   u8g2.drawHLine(OLED_A_X0, OLED_RULE_Y, OLED_RULE_W);
+  u8g2.drawVLine(OLED_LANE_DIVIDER_X, 0, OLED_HEIGHT);
 
   oledDrawPower(b.packW, b.packI, fresh);               // power row
   oledDrawLane(b.packW, fresh);                         // arrow lane
@@ -4594,358 +5618,585 @@ static void oledTick() {
 }
 
 // ============================================================
-//  SECTION 15 - LOCAL WEB API
+//  SECTION 15 - (removed in Patch 8)
+//
+//  The local web server, its API, Basic auth, the rate limiter, mDNS
+//  and the PC-relay endpoints are gone: the device is standalone and
+//  Firebase is its only interface. Remote light control in travel mode
+//  arrives through Firebase /commands/house (HouseCmd.h, netTask).
 // ============================================================
-static bool authOk(AsyncWebServerRequest* req) {
-  if (strlen(WEB_USER) == 0) return true;
-  if (req->authenticate(WEB_USER, WEB_PASS)) return true;
-  req->requestAuthentication();
-  return false;
-}
-
-static String uploadBuf;
-
-static void ingestLine(const String& line) {
-  if (line.length() < 10) return;
-  long ts = jsonLong(line, "t");
-  if (ts < 1700000000L) return;
-  struct tm tmv; time_t t = (time_t)ts; localtime_r(&t, &tmv);
-  char path[32];
-  snprintf(path, sizeof(path), HISTORY_DIR "/%04d%02d%02d.csv",
-           tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
-  FS_LOCK();
-  bool isNew = !LittleFS.exists(path);
-  File f = LittleFS.open(path, "a");
-  if (f) {
-    if (isNew) f.println("t,v,i,p,soc,pv,src");
-    f.printf("%ld,%.2f,%.2f,%.1f,%ld,%.1f,%ld\n", ts,
-             jsonFloat(line, "v"), jsonFloat(line, "i"), jsonFloat(line, "p"),
-             jsonLong(line, "soc"), jsonFloat(line, "pv"), jsonLong(line, "src"));
-    f.close();
-  }
-  FS_UNLOCK();
-}
-
-static String monthlyJson(int year) {
-  float kwh[12] = {0}, used[12] = {0};
-  int   days[12] = {0};
-
-  FS_LOCK();
-  File f = LittleFS.open(DAILY_FILE, "r");
-  if (f) {
-    f.readStringUntil('\n');
-    while (f.available()) {
-      String row = f.readStringUntil('\n');
-      row.trim();
-      if (row.length() < 12) continue;
-      int y = row.substring(0, 4).toInt();
-      int m = row.substring(5, 7).toInt();
-      if (y != year || m < 1 || m > 12) continue;
-      int c1 = row.indexOf(',');
-      int c2 = row.indexOf(',', c1 + 1);
-      int c3 = row.indexOf(',', c2 + 1);
-      int c4 = row.indexOf(',', c3 + 1);
-      if (c1 < 0 || c2 < 0 || c3 < 0 || c4 < 0) continue;
-      float dis = row.substring(c2 + 1, c3).toFloat();
-      float har = row.substring(c3 + 1, c4).toFloat();
-      kwh[m - 1]  += har / 1000.0f;
-      used[m - 1] += dis / 1000.0f;
-      days[m - 1] += 1;
-    }
-    f.close();
-  }
-  FS_UNLOCK();
-
-  // fold today's running total in so the current month is not short
-  struct tm tmv;
-  if (localNow(&tmv) && tmv.tm_year + 1900 == year) {
-    kwh[tmv.tm_mon]  += harvestWhToday() / 1000.0f;
-    used[tmv.tm_mon] += todayDisWh / 1000.0f;
-    days[tmv.tm_mon] += 1;
-  }
-
-  String out = "{\"year\":" + String(year) + ",\"months\":[";
-  float total = 0;
-  for (int i = 0; i < 12; i++) {
-    if (i) out += ",";
-    out += "{\"m\":" + String(i + 1) +
-           ",\"kwh\":" + String(kwh[i], 3) +
-           ",\"used\":" + String(used[i], 3) +
-           ",\"days\":" + String(days[i]) + "}";
-    total += kwh[i];
-  }
-  out += "],\"totalKwh\":" + String(total, 3) + "}";
-  return out;
-}
-
-static void addCors(AsyncWebServerResponse* r) {
-  r->addHeader("Access-Control-Allow-Origin", "*");
-}
-
-static void setupWebServer() {
-  server.on("/api/live", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!authOk(req)) return;
-    char buf[3800];
-    buildLiveJson(buf, sizeof(buf));
-    AsyncWebServerResponse* r = req->beginResponse(200, "application/json", buf);
-    addCors(r);
-    req->send(r);
-  });
-
-  server.on("/api/history", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!authOk(req)) return;
-    String date = req->hasParam("date") ? req->getParam("date")->value() : "";
-    if (date.length() != 10) { char d[12]; dateString(nowEpoch(), d); date = d; }
-    String path = String(HISTORY_DIR "/") + date.substring(0, 4) +
-                  date.substring(5, 7) + date.substring(8, 10) + ".csv";
-    if (!LittleFS.exists(path)) { req->send(404, "text/plain", "no data for " + date); return; }
-    AsyncWebServerResponse* r = req->beginResponse(LittleFS, path, "text/csv");
-    addCors(r);
-    req->send(r);
-  });
-
-  server.on("/api/daily", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!authOk(req)) return;
-    if (!LittleFS.exists(DAILY_FILE)) {
-      req->send(200, "text/csv", "date,chgWh,disWh,harvestWh,peakW,minSoc,utilMin\n");
-      return;
-    }
-    AsyncWebServerResponse* r = req->beginResponse(LittleFS, DAILY_FILE, "text/csv");
-    addCors(r);
-    req->send(r);
-  });
-
-  server.on("/api/monthly", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!authOk(req)) return;
-    struct tm tmv;
-    int year = localNow(&tmv) ? tmv.tm_year + 1900 : 2026;
-    if (req->hasParam("year")) year = req->getParam("year")->value().toInt();
-    AsyncWebServerResponse* r = req->beginResponse(200, "application/json", monthlyJson(year));
-    addCors(r);
-    req->send(r);
-  });
-
-  server.on("/api/upload", HTTP_POST,
-    [](AsyncWebServerRequest* req) {
-      if (!authOk(req)) return;
-      int n = 0;
-      while (uploadBuf.length()) {
-        int nl = uploadBuf.indexOf('\n');
-        String line = nl < 0 ? uploadBuf : uploadBuf.substring(0, nl);
-        uploadBuf = nl < 0 ? String() : uploadBuf.substring(nl + 1);
-        line.trim();
-        if (line.length()) { ingestLine(line); n++; }
-      }
-      req->send(200, "application/json", "{\"ok\":true,\"accepted\":" + String(n) + "}");
-    },
-    nullptr,
-    [](AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
-      if (index == 0) { uploadBuf = ""; uploadBuf.reserve(total < 16384 ? total + 8 : 16384); }
-      if (uploadBuf.length() > 16384) return;
-      for (size_t i = 0; i < len; i++) uploadBuf += (char)data[i];
-    });
-
-  server.on("/api/relay", HTTP_ANY, [](AsyncWebServerRequest* req) {
-    if (!authOk(req)) return;
-    if (req->hasParam("src")) {
-      String s = req->getParam("src")->value();
-      if      (s == "auto")    manualSrc = SRC_NONE;
-      else if (s == "solar")   { manualSrc = SRC_SOLAR;   manualSince = millis(); }
-      else if (s == "utility") { manualSrc = SRC_UTILITY; manualSince = millis(); }
-      Serial.printf("[web] source request: %s\n", s.c_str());
-    }
-    if (req->hasParam("light")) {
-      // Accepts the words and the legacy 0/1 the older on-device
-      // page sent, so an un-updated dashboard keeps working.
-      String v = req->getParam("light")->value();
-      if      (v == "auto") lightMode = LIGHT_AUTO;
-      else if (v == "on")   lightMode = LIGHT_ON;
-      else if (v == "off")  lightMode = LIGHT_OFF;
-      else                  lightMode = v.toInt() != 0 ? LIGHT_ON : LIGHT_OFF;
-      Serial.printf("[web] lights request: %s\n", lightModeName());
-    }
-    if (req->hasParam("ackNight")) {
-      // Part D: acknowledge clears the alarm for the rest of tonight.
-      // It is a DISPLAY acknowledgement -- it changes no source state.
-      nightAcked = true;
-      nightAlarm = false;
-      Serial.println("[night] acknowledged from the dashboard");
-    }
-    req->send(200, "application/json",
-      String("{\"src\":\"") + srcName(srcActual) + "\",\"manual\":" +
-      (manualSrc != SRC_NONE ? "true" : "false") +
-      ",\"light\":" + (lightOn ? "true" : "false") +
-      ",\"lightMode\":\"" + lightModeName() + "\"" +
-      ",\"cutoff\":" + (loadCut ? "true" : "false") +
-      ",\"travel\":" + (travelMode ? "true" : "false") + "}");
-  });
-
-  server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest* req) {
-    if (!authOk(req)) return;
-    char buf[620];
-    snprintf(buf, sizeof(buf),
-      "{\"socCebOn\":%d,\"socCebOff\":%d,\"socCebSafe\":%d,\"socCebEarly\":%d,"
-      "\"cebClearRelease\":\"%02d:%02d\",\"cebHeavyRelease\":\"%02d:%02d\","
-      "\"cebActive\":%s,\"cebReleaseToday\":\"%02d:%02d\","
-      "\"weather\":\"%s\",\"weatherFresh\":%s,\"weatherSource\":\"%s\","
-      "\"socCritical\":%d,\"socBuzzerWarn\":%d,\"socLoadCutoff\":%d,"
-      "\"capacityAh\":%.0f,\"oled\":%s,"
-      "\"travelOn\":\"%02d:%02d\",\"travelOff\":\"%02d:%02d\","
-      "\"wifiRetrySec\":%lu,\"logSec\":%lu,\"liveSec\":%lu}",
-      SOC_CEB_ON, SOC_CEB_OFF, SOC_CEB_SAFE, CEB_EARLY_RELEASE_SOC,
-      CEB_CLEAR_RELEASE_HOUR, CEB_CLEAR_RELEASE_MINUTE,
-      CEB_HEAVY_RELEASE_HOUR, CEB_HEAVY_RELEASE_MINUTE,
-      cebOn ? "true" : "false", cebRelMin / 60, cebRelMin % 60,
-      wxName(wxEffectiveClass()), wxTrusted() ? "true" : "false",
-      wxDecisionSrc(),        /* which evidence is in force right now */
-      SOC_CRITICAL, SOC_BUZZER_WARN, LOAD_CUT_SOC,
-      PACK_CAPACITY_AH, OLED_ENABLE ? "true" : "false",
-      TRAVEL_LIGHTS_ON_H, TRAVEL_LIGHTS_ON_M, TRAVEL_LIGHTS_OFF_H, TRAVEL_LIGHTS_OFF_M,
-      (unsigned long)(WIFI_RETRY_MAX_MS / 1000),
-      (unsigned long)(OFFLINE_LOG_MS / 1000), (unsigned long)(LIVE_PUSH_MS / 1000));
-    req->send(200, "application/json", buf);
-  });
-
-  // health endpoint for external monitoring
-  server.on("/api/health", HTTP_GET, [](AsyncWebServerRequest* req) {
-    char buf[256];
-    snprintf(buf, sizeof(buf),
-      "{\"ok\":%s,\"ble\":\"%s\",\"reconn\":%lu,\"wifi\":%s,"
-      "\"heap\":%lu,\"minHeap\":%lu,\"up\":%lu,\"queued\":%u}",
-      bmsFresh() ? "true" : "false", bleStateName(bleState),
-      (unsigned long)bleReconnects,
-      WiFi.status() == WL_CONNECTED ? "true" : "false",
-      (unsigned long)ESP.getFreeHeap(),
-      (unsigned long)ESP.getMinFreeHeap(),
-      (unsigned long)(millis() / 1000), bufferedLines);
-    AsyncWebServerResponse* r = req->beginResponse(200, "application/json", buf);
-    addCors(r);
-    req->send(r);
-  });
-
-  server.serveStatic("/", LittleFS, "/www/").setDefaultFile("index.html");
-  server.onNotFound([](AsyncWebServerRequest* req) {
-    req->send(404, "text/plain", "not found");
-  });
-
-  server.begin();
-  Serial.println("[web] server on port 80");
-}
-
-// Bring the web server up only after the BMS link is established,
-// or after the grace period if the BMS never shows up. AsyncTCP's
-// task and buffers take a sizeable bite out of the heap and NimBLE
-// needs contiguous heap plus radio time to walk the GATT table.
-#ifndef WEB_START_GRACE_MS
-#define WEB_START_GRACE_MS 90000UL
-#endif
-
-static void webServerTask() {
-  static bool started = false;
-  if (started) return;
-  if (!bmsShared.lastFrameMs && millis() < WEB_START_GRACE_MS) return;
-  started = true;
-  Serial.printf("[web] starting (%s), heap %lu\n",
-                bmsShared.lastFrameMs ? "BMS link up" : "grace period expired",
-                (unsigned long)ESP.getFreeHeap());
-  setupWebServer();
-  if (WiFi.status() == WL_CONNECTED && MDNS.begin(MDNS_NAME)) {
-    MDNS.addService("http", "tcp", 80);
-    Serial.printf("[web] http://%s.local/\n", MDNS_NAME);
-  }
-}
 
 // ============================================================
 //  SECTION 16 - NETWORK TASK
 //
 //  Everything that can block on the network lives here, off the
 //  control path and far away from any BLE callback.
+//
+//  Patch 7. netTask owns the Wi-Fi driver: wifiStart(), wifiReconnect()
+//  and wifiStationRestart() below are the ONLY callers of WiFi.mode(),
+//  WiFi.begin(), esp_wifi_connect() and esp_wifi_disconnect() in the
+//  firmware. Arduino auto-reconnect is off. NetSupervisor.h decides
+//  WHEN to act (zombie detection, the step 1/2/3 ladder); this file
+//  only carries the decision out. Travel mode no longer touches Wi-Fi
+//  and the hourly WIFI_HEALTH_CHECK is gone: the supervisor checks the
+//  link every pass and probes the gateway every NET_GW_PROBE_MS.
 // ============================================================
-static void onWifiUp() {
-  Serial.printf("[WiFi] up, IP %s\n", WiFi.localIP().toString().c_str());
+static std::atomic<int> wifiDisconnectReason{-1};
 
-  time_t before = nowEpoch();
-  configTime(TZ_OFFSET_SEC, 0, NTP_1, NTP_2);
-  for (int i = 0; i < 40 && nowEpoch() < 1700000000L; i++) vTaskDelay(pdMS_TO_TICKS(250));
+static void wifiStationDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
+  wifiDisconnectReason.store(info.wifi_sta_disconnected.reason);
+}
 
-  if (nowEpoch() > 1700000000L) {
-    if (!ntpSynced && before > 1000000000L) {
-      clockAdj = (int32_t)(nowEpoch() - before);
-      if (clockAdj > 86400 || clockAdj < -86400) clockAdj = 0;
-      Serial.printf("[time] clock corrected by %ld s\n", (long)clockAdj);
+static sp::NetSupervisorConfig netSupConfig() {
+  sp::NetSupervisorConfig c;
+  c.gwProbeMs         = NET_GW_PROBE_MS;
+  c.zombieFails       = NET_ZOMBIE_FAILS;
+  c.upstreamProbeMs   = NET_UPSTREAM_PROBE_MS;
+  c.unverifiedGraceMs = NET_UNVERIFIED_GRACE_MS;
+  c.verifyHoldMs      = NET_VERIFY_HOLD_MS;
+  c.step1Ms           = NET_STEP1_MS;
+  c.step1RepeatMs     = NET_STEP1_REPEAT_MS;
+  c.step2Ms           = NET_STEP2_MS;
+  c.step2GapMs[0]     = NET_STEP2_GAP1_MS;
+  c.step2GapMs[1]     = NET_STEP2_GAP2_MS;
+  c.step2GapMs[2]     = NET_STEP2_GAP3_MS;
+  c.step2GapTailMs    = NET_STEP2_TAIL_MS;
+  c.step3Ms           = NET_STEP3_MS;
+  c.rebootRecheckMs   = 60000UL;
+  c.joinTimeoutMs     = NET_JOIN_TIMEOUT_MS;
+  c.relayStaleMs      = 300000UL;
+  return c;
+}
+static sp::NetSupervisor netSup(netSupConfig());   // netTask only
+
+static void joinMark(uint32_t now) {
+  netSup.joinStarted(now);
+  wifiJoinUntil = (now + NET_JOIN_TIMEOUT_MS) | 1;  // bleTask holds off meanwhile
+}
+
+static void coexApply(bool balanced) {
+#if __has_include("esp_coexist.h")
+  static int8_t cur = -1;
+  const int8_t want = balanced ? 1 : 0;
+  if (cur == want) return;
+  cur = want;
+  // NOTE: esp_coex_preference_set() is documented as deprecated in
+  // ESP-IDF 5.x and aimed at classic BT. Its effect on BLE could not be
+  // verified (the coexistence library is a binary); it is kept because
+  // it is harmless and the call the earlier firmware relied on.
+  esp_coex_preference_set(balanced ? ESP_COEX_PREFER_BALANCE : ESP_COEX_PREFER_BT);
+  Serial.printf("[net] radio arbitration -> %s\n",
+                balanced ? "BALANCED (Wi-Fi repair in progress)" : "PREFER BT (LAN healthy)");
+  netLogPush(EV_COEX, want, 0);
+#else
+  (void)balanced;
+#endif
+}
+
+// ---- the single Wi-Fi driver path -------------------------------------
+enum class WifiPhase : uint8_t { Idle, ConnectAfterDisconnect, StartAfterOff };
+static WifiPhase wifiPhase = WifiPhase::Idle;
+static uint32_t  wifiPhaseAt = 0;
+static bool      wifiEventRegistered = false;
+
+static void wifiStart(uint32_t now) {
+  // Credentials live in config.h; a recovery must not churn flash storage.
+  WiFi.persistent(false);
+  if (!WiFi.mode(WIFI_STA)) {
+    Serial.println("[wifi] could not start Wi-Fi station");
+    return;
+  }
+  if (!wifiEventRegistered) {
+    WiFi.onEvent(wifiStationDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    wifiEventRegistered = true;
+  }
+  WiFi.setAutoReconnect(false);   // Patch 7: the supervisor owns every reconnect
+  WiFi.setSleep(true);            // Leave radio time for the JK BMS (see header).
+  Serial.printf("[wifi] connecting | SSID=%s\n", WIFI_SSID);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  joinMark(now);
+}
+
+static void wifiReconnect(uint32_t now, const char* why) {
+  if (WiFi.STA.connected()) {
+    // A zombie association: leave it first, connect on a later pass.
+    const esp_err_t e = esp_wifi_disconnect();
+    Serial.printf("[wifi] %s: leaving the association first | %s\n", why, esp_err_to_name(e));
+    wifiPhase = WifiPhase::ConnectAfterDisconnect;
+    wifiPhaseAt = now + 500;
+  } else {
+    const esp_err_t e = esp_wifi_connect();
+    Serial.printf("[wifi] %s: reconnect | %s\n", why, esp_err_to_name(e));
+    joinMark(now);
+  }
+}
+
+static void wifiStationRestart(uint32_t now) {
+  ++wifiStationRestarts;
+  tlsDrop("Wi-Fi station restart");
+  if (!WiFi.mode(WIFI_OFF)) Serial.println("[wifi] station stop failed");
+  // Started again from wifiService() on a later pass, not after a delay.
+  wifiPhase = WifiPhase::StartAfterOff;
+  wifiPhaseAt = now + 500;
+}
+
+static void wifiService(uint32_t now) {
+  if (wifiPhase == WifiPhase::Idle || (int32_t)(now - wifiPhaseAt) < 0) return;
+  const WifiPhase p = wifiPhase;
+  wifiPhase = WifiPhase::Idle;
+  if (p == WifiPhase::ConnectAfterDisconnect) {
+    const esp_err_t e = esp_wifi_connect();
+    Serial.printf("[wifi] reconnect | %s\n", esp_err_to_name(e));
+    joinMark(now);
+  } else {
+    wifiStart(now);
+  }
+}
+
+// ---- probes -------------------------------------------------------------
+// TCP connect with a timeout. 1 = the host answered (SYN-ACK or RST:
+// either proves it is there), 0 = silence, -1 = no socket available.
+static int tcpReach(const IPAddress& ip, uint16_t port, uint32_t timeoutMs) {
+  const int s = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s < 0) return -1;
+  const int fl = lwip_fcntl(s, F_GETFL, 0);
+  lwip_fcntl(s, F_SETFL, fl | O_NONBLOCK);
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_port = htons(port);
+  a.sin_addr.s_addr = (uint32_t)ip;
+  int result = 0;
+  if (lwip_connect(s, (struct sockaddr*)&a, sizeof(a)) == 0) {
+    result = 1;
+  } else if (errno == EINPROGRESS) {
+    fd_set wf;
+    FD_ZERO(&wf);
+    FD_SET(s, &wf);
+    struct timeval tv;
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    if (lwip_select(s + 1, nullptr, &wf, nullptr, &tv) > 0) {
+      int err = 0;
+      socklen_t len = sizeof(err);
+      lwip_getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len);
+      result = (err == 0 || err == ECONNREFUSED) ? 1 : 0;
     }
-    ntpSynced = true;
+  } else if (errno == ECONNREFUSED) {
+    result = 1;
+  }
+  lwip_close(s);
+  return result;
+}
+
+// L2: does the gateway answer? Port 80 (router admin page) then 53 (its
+// DNS forwarder). Either an accept or a refusal counts.
+static int gatewayProbe(const IPAddress& gw) {
+  const int a = tcpReach(gw, 80, NET_PROBE_TIMEOUT_MS);
+  if (a == 1) return 1;
+  esp_task_wdt_reset();
+  const int b = tcpReach(gw, 53, NET_PROBE_TIMEOUT_MS);
+  if (b == 1) return 1;
+  return (a < 0 && b < 0) ? -1 : 0;
+}
+
+// L3 + L4. Information only: an upstream fault never climbs the ladder.
+static void upstreamProbe() {
+  IPAddress answer;
+  const bool dnsOk = WiFi.hostByName(FIREBASE_HOST, answer) == 1 && validIpv4(answer);
+  esp_task_wdt_reset();
+  const bool tcpOk = tcpReach(IPAddress(1, 1, 1, 1), 443, 1500) == 1;
+  netSup.dnsResult(millis(), dnsOk);
+  netSup.tcpResult(millis(), tcpOk);
+  const NetworkCheck d = dnsOk ? NET_UP : NET_DOWN, t = tcpOk ? NET_UP : NET_DOWN;
+  if (d != dnsCheck.load() || t != internetCheck.load()) {
+    Serial.printf("[net] upstream: DNS %s, TCP 1.1.1.1:443 %s%s\n", dnsOk ? "up" : "DOWN", tcpOk ? "up" : "DOWN",
+                  (dnsOk && tcpOk) ? "" : " - ISP/router WAN fault; LAN is fine, no Wi-Fi action taken");
+    netLogPush(EV_UPSTREAM, (int16_t)((dnsOk ? 1 : 0) | (tcpOk ? 2 : 0)), 0);
+  }
+  dnsCheck = d;
+  internetCheck = t;
+}
+
+static void onWifiUp(bool hasRoute) {
+  Serial.printf("[wifi] LAN UP | IP=%s | RSSI=%d dBm\n",
+                WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
+  Serial.printf("[wifi] gateway=%s | subnet=%s | channel=%d\n",
+                WiFi.gatewayIP().toString().c_str(), WiFi.subnetMask().toString().c_str(),
+                (int)WiFi.channel());
+  if (!hasRoute) {
+    Serial.println("[wifi] local address ready; no default gateway");
+    return;
+  }
+  // Keep both DHCP-provided DNS servers and add a third if the slot is empty.
+  if (!validIpv4(WiFi.dnsIP(2))) WiFi.STA.dnsIP(2, IPAddress(1, 1, 1, 1));
+  Serial.printf("[wifi] DNS servers=%s, %s, %s\n",
+                WiFi.dnsIP(0).toString().c_str(), WiFi.dnsIP(1).toString().c_str(),
+                WiFi.dnsIP(2).toString().c_str());
+  (void)esp_sntp_get_sync_status();
+  configTime(TZ_OFFSET_SEC, 0, NTP_1, NTP_2);
+}
+
+// ---- cloud ---------------------------------------------------------------
+// Patch 8: one mode only. The device writes Firebase itself over one TLS
+// session owned by netTask. "cloudMode" in /live keeps its key and now
+// always reads "direct"; the web app's DEVICE chip reads "via":"device".
+static const char* cloudModeKey() { return "direct"; }
+
+// ---- Patch 8: remote light command, travel mode only (HouseCmd.h) -------
+// netTask reads /commands/house on the shared TLS session and hands a
+// well-formed, new record to loopTask through houseCmdQ. Every decision
+// (session, expiry, BMS, low-battery cut) is made by travelTask() on
+// loopTask, the only writer of the load relay. Nothing here moves a relay.
+static void pollHouseCommand() {
+  static char lastQueued[21] = "";
+  static char body[640];                             // netTask only; off its stack
+  if (!fbGet("/commands/house", body, sizeof(body))) return;
+  if (strcmp(body, "null") == 0) return;
+  sp::HouseCommand c;
+  if (!sp::houseParse(body, strlen(body), &c)) {
+    static uint32_t lastGripe = 0;
+    if (!lastGripe || millis() - lastGripe > 600000UL) {
+      lastGripe = millis() | 1;
+      Serial.println("[house] /commands/house has an unexpected shape - ignored");
+    }
+    return;
+  }
+  if (strcmp(c.id, lastQueued) == 0) return;        // already handed over
+  if (houseCmdQ && xQueueOverwrite(houseCmdQ, &c) == pdPASS) {
+    strlcpy(lastQueued, c.id, sizeof(lastQueued));
+    Serial.printf("[house] command %s received: mode %d\n", c.id, c.mode);
   }
 }
 
 static void netTask(void*) {
   esp_task_wdt_add(NULL);
 
-  bool wifiWasUp = false;
-  uint32_t tWifi = 0, tLive = 0, tDaily = 0, tUp = 0, tDaySync = 0;
-  uint32_t wifiBackoff = WIFI_RETRY_MS;   // grows to WIFI_RETRY_MAX_MS
+  wifiStart(millis());
+  netLogPush(EV_BOOT, (int16_t)bootReasonEx, 0);
+
+  bool wifiWasUp = false, everUp = false, lanWasUp = false, wasZombie = false;
+  IPAddress activeIp, activeGateway;
+  uint32_t tWifiUp = 0, tLive = 0, tDaily = 0, tUp = 0, tDaySync = 0, tCmd = 0;
+  uint32_t tHeap = 0, tOutageLog = 0, tRssi = 0, tPrune = 0, gwRetryAt = 0;
+  uint32_t heapLowSince = 0, cloudSeen = 0;
+  bool     cloudGateSaid = false;
+  uint8_t  lastLadder = 0;
+  int8_t   rssi = 0;
+  uint8_t  channel = 0;
+  time_t beforeNtp = 0;
 
   for (;;) {
     esp_task_wdt_reset();
     uint32_t now = millis();
-    bool wifiUp = WiFi.status() == WL_CONNECTED;
 
-    if (wifiUp && !wifiWasUp) { onWifiUp(); wifiBackoff = WIFI_RETRY_MS; }
-    if (!wifiUp && wifiWasUp) tlsDrop("wifi lost");
-    wifiWasUp = wifiUp;
+    // ---- 1. driver events, and the second half of a two-phase action
+    const int reason = wifiDisconnectReason.exchange(-1);
+    if (reason >= 0) {
+      netSup.disconnected(reason);
+      Serial.printf("[wifi] disconnected: reason %d (%s)\n", reason, wifiReasonName(reason));
+      netLogPush(EV_DISCONNECT, (int16_t)reason, 0);
+    }
+    wifiService(now);
 
-    if (!wifiUp) {
-      // Escalating retry: seconds for a blip, then settling at
-      // WIFI_RETRY_MAX_MS (15 min) for a real outage. Nothing here
-      // blocks -- the control loop has never waited on WiFi.
-      if (now - tWifi >= wifiBackoff) {
-        tWifi = now;
-        Serial.printf("[WiFi] retrying (next in %lus)...\n", (unsigned long)(wifiBackoff / 1000));
-        WiFi.disconnect(true);
-        WiFi.mode(WIFI_STA);
-        WiFi.begin(WIFI_SSID, WIFI_PASS);
-        wifiBackoff = wifiBackoff * 2;
-        if (wifiBackoff > WIFI_RETRY_MAX_MS) wifiBackoff = WIFI_RETRY_MAX_MS;
+    // ---- 2. L1 / L2 as the driver sees them
+    const bool associated = WiFi.STA.connected();
+    const IPAddress ip = associated && WiFi.STA.hasIP() ? WiFi.localIP() : IPAddress();
+    const bool wifiUp = validIpv4(ip);
+    const IPAddress gateway = wifiUp ? WiFi.gatewayIP() : IPAddress();
+    const bool routeUp = wifiUp && validIpv4(gateway);
+    wifiDefaultRoute = routeUp;
+    netSup.observeLink(now, associated, routeUp);
+    {
+      // L5 (information only): Patch 8 feeds it the last successful
+      // Firebase request instead of a relay poll.
+      const uint32_t ok = cloudLastOkMs.load();
+      if (ok && ok != cloudSeen) { cloudSeen = ok; netSup.relayPolled(ok); }
+    }
+
+    // A quick roam or DHCP change can replace the connection between polls.
+    // Drop the TLS socket for the new interface address.
+    const bool addressChanged = wifiUp && (ip != activeIp || gateway != activeGateway);
+    if (wifiWasUp && (!wifiUp || reason >= 0 || addressChanged)) {
+      tlsDrop("wifi link or address changed");
+      dnsCheck = NET_UNKNOWN;
+      internetCheck = NET_UNKNOWN;
+      firebaseCheck = NET_UNKNOWN;
+      firebaseRetryPending = false;
+      wifiWasUp = false;
+    }
+    if (wifiUp && !wifiWasUp) {
+      activeIp = ip;
+      activeGateway = gateway;
+      beforeNtp = nowEpoch();
+      tWifiUp = now;
+      onWifiUp(routeUp);
+      wifiWasUp = true;
+      everUp = true;
+      netLogPush(EV_LINK_UP, (int16_t)WiFi.RSSI(), (int32_t)WiFi.channel());
+    }
+
+    // ---- 3. probes: at most one kind per pass
+    if (routeUp) {
+      const sp::NetProbe due = netSup.probeDue(now);
+      if (due == sp::NetProbe::Gateway && (int32_t)(now - gwRetryAt) >= 0) {
+        const int r = gatewayProbe(gateway);
+        if (r < 0) {
+          gwRetryAt = now + 5000;                // no socket: no verdict, try again shortly
+        } else {
+          netSup.gatewayResult(millis(), r == 1);
+          if (r == 0) {
+            Serial.printf("[net] gateway %s did not answer (TCP 80 and 53)\n", gateway.toString().c_str());
+            netLogPush(EV_GW_FAIL, 0, 0);
+          }
+        }
+        esp_task_wdt_reset();
+      } else if (due == sp::NetProbe::Upstream && !bleBusy) {
+        upstreamProbe();
+        esp_task_wdt_reset();
       }
-      vTaskDelay(pdMS_TO_TICKS(200));
-      continue;
     }
 
-    // Hold every TLS handshake until the BMS link is up (or the
-    // grace period expires): a handshake takes the radio for a
-    // moment, and doing that while NimBLE is still walking the
-    // GATT table is what made the BMS connect intermittently.
+    // ---- 4. the repair ladder: at most one action per pass
+    now = millis();
+    const sp::NetAction act = netSup.step(now);
+    const unsigned long outS = (unsigned long)(netSup.outageMs(now) / 1000UL);
+    switch (act) {
+      case sp::NetAction::QuickRetry:
+        Serial.println("[net] link lost - one immediate reconnect");
+        netLogPush(EV_QUICK_RETRY, 0, 0);
+        wifiReconnect(now, "quick retry");
+        break;
+      case sp::NetAction::SoftReconnect:
+        Serial.printf("[net] STEP 1 after %lus: soft reconnect\n", outS);
+        netLogPush(EV_SOFT_RECONNECT, 1, (int32_t)outS);
+        wifiReconnect(now, "step 1");
+        break;
+      case sp::NetAction::StationRestart:
+        Serial.printf("[net] STEP 2 after %lus: Wi-Fi station restart #%lu\n", outS,
+                      (unsigned long)netSup.stationRestarts());
+        netLogPush(EV_STATION_RESTART, 2, (int32_t)outS);
+        wifiStationRestart(now);
+        break;
+      case sp::NetAction::Reboot:
+        if (!rebootReqNet.load())
+          Serial.printf("[net] STEP 3 after %lus: controlled reboot requested - waiting for the safe gate\n", outS);
+        netLogPush(EV_REBOOT_REQUEST, 1, (int32_t)outS);
+        rebootReqNet.store(true);
+        break;
+      default:
+        break;
+    }
+    if (!netSup.rebootPending()) rebootReqNet.store(false);
+
+    if (netSup.zombie() && !wasZombie) {
+      Serial.printf("[net] ZOMBIE link: associated with %s but the gateway missed %u probes - outage from the first miss\n",
+                    ip.toString().c_str(), (unsigned)NET_ZOMBIE_FAILS);
+      netLogPush(EV_ZOMBIE, 0, 0);
+    }
+    wasZombie = netSup.zombie();
+    if (netSup.lanUp() != lanWasUp) {
+      lanWasUp = netSup.lanUp();
+      if (lanWasUp) {
+        Serial.printf("[net] LAN proven (%s) - outage over\n",
+                      netSup.gatewayTrusted() ? "gateway answered" : "link held, router does not answer probes");
+        netLogPush(EV_LAN_PROVEN, (int16_t)lastLadder, 0);
+      }
+    }
+    if (netSup.outage() && now - tOutageLog >= NETWORK_DIAG_INTERVAL_MS) {
+      tOutageLog = now;
+      Serial.printf("[net] outage %lus | L1 %s L2 %s | ladder step %u | last reason %d (%s)\n", outS,
+                    associated ? "up" : "down", triName((uint8_t)netSup.l2()), netSup.ladderStep(),
+                    netSup.lastReason(), wifiReasonName(netSup.lastReason()));
+    }
+    lastLadder = netSup.ladderStep();
+
+    // ---- 5. radio arbitration follows the supervisor
+    coexApply(netSup.coexBalanced());
+
+    // ---- 6. publish
+    if (now - tRssi >= 1000UL) {
+      tRssi = now;
+      rssi = associated ? (int8_t)WiFi.RSSI() : 0;
+      channel = associated ? (uint8_t)WiFi.channel() : 0;
+    }
+    WifiLinkState link;
+    if (!associated)               link = everUp ? WifiLinkState::Reconnecting : WifiLinkState::Starting;
+    else if (!routeUp)             link = WifiLinkState::Dhcp;
+    else if (netSup.zombie())      link = WifiLinkState::Zombie;
+    else if (netSup.lanUp())       link = WifiLinkState::Up;
+    else                           link = WifiLinkState::Verifying;
+    wifiLinkState.store(link);
+    {
+      NetStatus s;
+      s.wifiState = (uint8_t)link;
+      s.ladder = netSup.ladderStep();
+      s.rssi = rssi;
+      s.channel = channel;
+      s.lastReason = (int16_t)netSup.lastReason();
+      s.l1 = (uint8_t)netSup.l1(); s.l2 = (uint8_t)netSup.l2(); s.gw = (uint8_t)netSup.gateway();
+      s.dns = (uint8_t)netSup.dns(); s.tcp = (uint8_t)netSup.tcp(); s.relay = (uint8_t)netSup.relay(now);
+      s.zombie = netSup.zombie(); s.upstreamFault = netSup.upstreamFault();
+      s.rebootPending = netSup.rebootPending() || rebootReqNet.load() || rebootReqHeap.load();
+      s.coexBalanced = netSup.coexBalanced(); s.joining = netSup.joining(now);
+      s.gwTrusted = netSup.gatewayTrusted();
+      s.outageS = outS;
+      s.softReconnects = netSup.softReconnects(); s.stationRestarts = netSup.stationRestarts();
+      s.zombies = netSup.zombieCount(); s.disconnects = netSup.disconnects();
+      s.rebootRequests = netSup.rebootRequests(); s.quickRetries = netSup.quickRetries();
+      const uint32_t ra = netSup.relayAgeMs(now);
+      s.relayAgeS = ra == 0xFFFFFFFFu ? 0xFFFFFFFFu : ra / 1000UL;
+      portENTER_CRITICAL(&netStatMux);
+      netStat = s;
+      portEXIT_CRITICAL(&netStatMux);
+    }
+
+    // ---- 7. time
+    if (wifiUp && esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED && timeReady()) {
+      if (!ntpSynced && beforeNtp > 1000000000L) {
+        int64_t correction = nowEpoch() - beforeNtp - (now - tWifiUp) / 1000UL;
+        clockAdj = (correction > 86400 || correction < -86400) ? 0 : (int32_t)correction;
+        Serial.printf("[time] clock corrected by %ld s\n", (long)clockAdj);
+      }
+      ntpSynced = true;
+    }
+
+    // ---- 8. the queue: acks, one maintenance step, the upload batch cache
+    const bool queueMore = queueService(now);
+    // Once per boot, after NTP: sweep daily.csv for rows of days that
+    // have not ended (left by the old UTC-before-Wi-Fi bug).
+    static bool earlyRowsSwept = false;
+    if (ntpSynced && !earlyRowsSwept) fsPruneDue = true;
+    if (fsPruneDue.load() && now - tPrune >= 60000UL) {
+      tPrune = now;
+      if (fsOk && xSemaphoreTake(fsLock, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        // today's date is read under the lock, so a midnight rollover
+        // (which appends under the same lock) cannot fall in between
+        const bool sweep = ntpSynced && !earlyRowsSwept;
+        pruneDailyCsv(sweep ? dateStamp(nowEpoch()) : 0);
+        pruneHistory();
+        FS_UNLOCK();
+        if (sweep) earlyRowsSwept = true;
+        fsPruneDue = false;
+      }
+      esp_task_wdt_reset();
+    }
+
+    // ---- 9. cloud work. Hold every TLS handshake until the BMS link is
+    // up (or the grace period expires) and while bleTask is walking the
+    // GATT table: a flag, not a delay -- this task simply does no cloud
+    // work on this pass, and neither task ever blocks on the other.
     //
-    // bleBusy extends that to RECONNECTS, which the original test
-    // missed: once lastFrameMs was ever set, a later BLE scan could
-    // still collide with a handshake. A flag, not a delay -- this
-    // task simply does no cloud work on this pass and comes back in
-    // 100 ms, and neither task ever blocks on the other.
-    bool cloudOk = (bmsShared.lastFrameMs || now >= WEB_START_GRACE_MS) && !bleBusy;
-
-    // Each of these can block for up to the 8 s HTTP timeout, so the
+    // Patch 8 order of importance, one TLS session for all of it:
+    //   live snapshot > remote light command > backlog > day totals > forecast
+    // Each request can block for up to the 8 s HTTP timeout, so the
     // watchdog is fed between them rather than once per iteration.
-    if (cloudOk && now - tLive >= LIVE_PUSH_MS) {
-      tLive = now; pushLive(); esp_task_wdt_reset();
+    const bool bmsGate = bmsGet().lastFrameMs != 0 || now >= CLOUD_START_GRACE_MS;
+    if (bmsGate && !cloudGateSaid) {
+      cloudGateSaid = true;
+      Serial.printf("[cloud] direct Firebase writes enabled (%s), heap %lu, largest block %lu\n",
+                    bmsGet().lastFrameMs ? "BMS link up" : "grace period expired",
+                    (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
     }
-    if (cloudOk && now - tDaily >= DAILY_PUSH_MS) {
-      tDaily = now; pushDailyToday(); esp_task_wdt_reset();
+    const bool clockReady = timeReady() || now - tWifiUp >= 10000UL;
+    const bool cloudOk = netSup.lanUp() && clockReady && bmsGate && !bleBusy;
+    const bool soon = livePushSoon.load() && now - tLive >= 1200UL;   // a command result
+    if (cloudOk && (soon || now - tLive >= LIVE_PUSH_MS)) {
+      tLive = now; livePushSoon = false; pushLive(); esp_task_wdt_reset();
     }
-    if (cloudOk && now - tDaySync >= 30000UL) {
-      tDaySync = now; syncPendingDaily(); esp_task_wdt_reset();
+    if (cloudOk && travelMode && timeReady() && now - tCmd >= HOUSE_COMMAND_POLL_MS) {
+      tCmd = now; pollHouseCommand(); esp_task_wdt_reset();
     }
-    if (cloudOk && now - tUp >= UPLOAD_TRY_MS) {
+    // Backlog: every UPLOAD_TRY_MS, faster while more than a batch waits.
+    const uint32_t upEvery = queueStatGet().queued > (uint32_t)QUEUE_BATCH ? UPLOAD_FAST_MS : UPLOAD_TRY_MS;
+    if (cloudOk && firebaseCheck == NET_UP && now - tUp >= upEvery) {
       tUp = now; uploadTask(); esp_task_wdt_reset();
     }
+    if (cloudOk && firebaseCheck == NET_UP && now - tDaySync >= 30000UL) {
+      tDaySync = now; syncPendingDaily(); esp_task_wdt_reset();
+    }
+    if (cloudOk && firebaseCheck == NET_UP && now - tDaily >= DAILY_PUSH_MS) {
+      tDaily = now; pushDailyToday(); esp_task_wdt_reset();
+    }
+    // Forecast last. weatherFetch() closes the Firebase session before it
+    // opens its own, so the two TLS sessions never coexist.
+    if (cloudOk) {
+      weatherTask();
+      esp_task_wdt_reset();
+    }
 
-    // The subordinate forecast (section 11c). Deliberately LAST, on
-    // its own short-lived client, so it can never delay or displace
-    // anything above it: the Firebase session object is not reused
-    // and not dropped, and a weather outage costs a log line.
-    if (cloudOk) { weatherTask(); esp_task_wdt_reset(); }
+    // ---- 10. heap guard: largest free block under HEAP_GUARD_BLOCK for
+    // HEAP_GUARD_MS asks for a gated HEAP_GUARD reboot.
+    if (now - tHeap >= 10000UL) {
+      tHeap = now;
+      const uint32_t blk = ESP.getMaxAllocHeap();
+      if (blk < HEAP_GUARD_BLOCK) {
+        if (!heapLowSince) {
+          heapLowSince = now | 1;
+          Serial.printf("[heap] largest free block %lu B < %lu B - guard armed\n",
+                        (unsigned long)blk, (unsigned long)HEAP_GUARD_BLOCK);
+          netLogPush(EV_HEAP_LOW, 0, (int32_t)blk);
+        } else if (now - heapLowSince >= HEAP_GUARD_MS && !rebootReqHeap.load()) {
+          Serial.printf("[heap] largest block under %lu B for %lu min - controlled reboot requested (HEAP_GUARD)\n",
+                        (unsigned long)HEAP_GUARD_BLOCK, (unsigned long)(HEAP_GUARD_MS / 60000UL));
+          netLogPush(EV_REBOOT_REQUEST, 2, (int32_t)blk);
+          rebootReqHeap.store(true);
+        }
+      } else {
+        if (heapLowSince) Serial.printf("[heap] largest block back to %lu B - guard disarmed\n", (unsigned long)blk);
+        heapLowSince = 0;
+        rebootReqHeap.store(false);
+      }
+    }
 
-    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(queueMore ? 20 : 100));
   }
+}
+
+// ---- Patch 7 additions to /live (read by buildLiveJson on loopTask) ----
+static int netRssi() { return netStatGet().rssi; }
+static uint32_t queueQueued() { return queueStatGet().queued; }
+
+// New keys only; every existing /live key keeps its name and meaning.
+static int buildLiveExtra(char* out, size_t cap) {
+  const NetStatus ns = netStatGet();
+  const QueueStat qs = queueStatGet();
+  const time_t now = nowEpoch();
+  const float days = (qs.oldestT > 0 && timeReady() && now > qs.oldestT)
+                     ? (float)(now - qs.oldestT) / 86400.0f : 0.0f;
+  const char* gwOk = ns.gw == (uint8_t)sp::Tri::Up ? "true" : ns.gw == (uint8_t)sp::Tri::Down ? "false" : "null";
+  const char* upstream = ns.upstreamFault ? "fault"
+                       : (ns.dns == (uint8_t)sp::Tri::Up && ns.tcp == (uint8_t)sp::Tri::Up) ? "ok" : "unknown";
+  return snprintf(out, cap,
+    "\"queued\":%lu,\"queueBad\":%lu,\"queueDays\":%.2f,\"queueOldest\":%ld,"
+    "\"queueUsage\":%lu,\"queueBudget\":%lu,\"queueThinned\":%lu,\"queueDropped\":%lu,"
+    "\"todayMinSoc\":%u,\"cloudMode\":\"%s\",\"via\":\"device\","
+    "\"net\":{\"wifiState\":\"%s\",\"ladderStep\":%u,\"rssi\":%d,\"channel\":%u,"
+    "\"lastReason\":\"%s\",\"lastReasonCode\":%d,\"gatewayOk\":%s,\"lan\":\"%s\","
+    "\"upstream\":\"%s\",\"relay\":\"%s\",\"outageS\":%lu,\"netRestarts\":%lu,"
+    "\"softReconnects\":%lu,\"zombies\":%lu,\"autoReboots\":%lu,\"rebootPending\":%s,"
+    "\"rebootBlock\":\"%s\",\"queueBad\":%lu},"
+    // Patch 8: remote light control state (the web app reads these) and
+    // the device's own cloud health (replaces the PC relay heartbeat).
+    "\"controlVersion\":1,\"travelSession\":\"%s\",\"travelOverride\":\"%s\","
+    "\"overrideUntil\":%lld,\"houseCmdId\":\"%s\",\"houseCmdStatus\":\"%s\","
+    "\"fw\":\"patch8\",\"fbOk\":%lu,\"fbFail\":%lu,\"cloudAgeS\":%ld,\"bootCount\":%lu",
+    (unsigned long)qs.queued, (unsigned long)qs.bad, days, (long)qs.oldestT,
+    (unsigned long)qs.usage, (unsigned long)QUEUE_BUDGET_BYTES,
+    (unsigned long)qs.downsampled, (unsigned long)qs.dropped,
+    (unsigned)todayMinSoc, cloudModeKey(),
+    wifiLinkName((WifiLinkState)ns.wifiState), ns.ladder, ns.rssi, ns.channel,
+    wifiReasonName(ns.lastReason), ns.lastReason, gwOk, triName(ns.l2),
+    upstream, triName(ns.relay), (unsigned long)ns.outageS,
+    (unsigned long)ns.stationRestarts, (unsigned long)ns.softReconnects,
+    (unsigned long)ns.zombies, (unsigned long)autoRebootCount,
+    ns.rebootPending ? "true" : "false", rebootBlock, (unsigned long)qs.bad,
+    travelSession,
+    travelOverride == 1 ? "on" : travelOverride == 2 ? "off" : "auto",
+    (long long)travelOverrideUntil, houseCmdId, houseCmdStatus,
+    (unsigned long)fbOkCount, (unsigned long)fbFailCount,
+    cloudLastOkMs.load() ? (long)((millis() - cloudLastOkMs.load()) / 1000UL) : -1L,
+    (unsigned long)bootCount);
 }
 
 // ============================================================
@@ -4965,6 +6216,15 @@ static void diagTick(uint32_t now) {
 
   if ((uint32_t)(now - heapLastLog) < HEAP_LOG_MS) return;
   heapLastLog = now;
+
+  stkHwm[0] = hBle ? (uint16_t)uxTaskGetStackHighWaterMark(hBle) : 0;
+  stkHwm[1] = hNet ? (uint16_t)uxTaskGetStackHighWaterMark(hNet) : 0;
+  stkHwm[2] = (uint16_t)uxTaskGetStackHighWaterMark(nullptr);
+  static bool netStackWarned = false;
+  if (hNet && stkHwm[1] < 1536 && !netStackWarned) {
+    netStackWarned = true;
+    Serial.printf("[diag] netTask stack headroom %u B < 1536 B - set NET_TASK_STACK 12288 in config.h\n", stkHwm[1]);
+  }
 
   uint32_t freeNow = ESP.getFreeHeap();
   uint32_t minEver = ESP.getMinFreeHeap();
@@ -4995,14 +6255,9 @@ void setup() {
   // Safe electrical state before anything else can take time:
   // both source relays open, load open, buzzer silent.
   //
-  // LEVEL BEFORE DIRECTION, and it matters. The ESP32 output latch
-  // reads 0 after a reset, so pinMode(pin, OUTPUT) alone drives the
-  // pin LOW the instant the driver is enabled -- which on this
-  // RELAY_ACTIVE_LOW board is the ENERGISED level. The pulse is
-  // about a microsecond and no mechanical relay can pull in inside
-  // 5 ms, so it has never been observable; but writing the safe
-  // level into the latch first means the coil is never commanded on
-  // at all, which is what the requirement actually asks for.
+  // Write each relay's de-energised level before enabling its output.
+  // This keeps startup safe for either active-HIGH or active-LOW
+  // relay modules and prevents an unintended coil pulse.
   relayCoil(RELAY_UTILITY_PIN, false);
   pinMode(RELAY_UTILITY_PIN, OUTPUT);
   // RELAY_SOLAR_PIN is -1 on the v5 changeover wiring; only configure
@@ -5012,20 +6267,11 @@ void setup() {
     pinMode(RELAY_SOLAR_PIN, OUTPUT);
   }
   setSourceRelays(SRC_NONE);
-  if (RELAY_LOAD_PIN >= 0) {
-    // DE-energised, before and after the driver is enabled. On this
-    // normally-closed contact that means the lights come up ON and
-    // the coil is never pulsed -- the level is written into the
-    // latch first, so enabling the output cannot produce an edge.
-    relayCoil(RELAY_LOAD_PIN, false);
-    pinMode(RELAY_LOAD_PIN, OUTPUT);
-    relayCoil(RELAY_LOAD_PIN, false);
-    lightOn = true;                  // the contact state we just made
-  }
+  travelTask(true);                  // preload the de-energised load state
   if (BUZZER_PIN >= 0) {
-    ledcSetup(BUZZER_LEDC_CH, 2000, BUZZER_LEDC_RES);
-    ledcAttachPin(BUZZER_PIN, BUZZER_LEDC_CH);
-    ledcWrite(BUZZER_LEDC_CH, 0);
+    if (ledcAttach(BUZZER_PIN, 2000, BUZZER_LEDC_RES)) {
+      ledcWrite(BUZZER_PIN, 0);
+    }
   }
 #if TRAVEL_SWITCH_ACTIVE_LOW
   pinMode(TRAVEL_SWITCH_PIN, INPUT_PULLUP);
@@ -5044,14 +6290,26 @@ void setup() {
   sysFault     = resetIsFault((uint8_t)bootReason);
   clockTrusted = resetKeepsClock((uint8_t)bootReason) && timeReady();
 
+  tzApplyEarly();          // local dates from the first read, not after Wi-Fi
+
   bool nvsOk = prefs.begin("solar", false);
   if (nvsOk) {
     loadCounters();        // may restore an approximate clock
+    saveCountersChanged(); // Patch 8: primes its copies of what NVS holds (writes nothing)
     resetLogLoad();
     panicLoad();           // last decoded panic, if any
     panicCapture();        // a NEW dump overrides it, then is erased
     sourceRestore();       // <-- relays re-applied within ms of boot
-    resetLogPush((uint8_t)bootReason,
+    // Patch 7: a gated reboot left its reason in NVS just before
+    // esp_restart(); the ring records NET_RECOVERY / HEAP_GUARD instead
+    // of a bare SW reset. Read after sourceRestore(), which comes first.
+    const uint8_t rbr = prefs.getUChar("rbr", 0);
+    if (rbr) prefs.remove("rbr");
+    bootReasonEx = (bootReason == ESP_RST_SW && rbr) ? rbr : (uint8_t)bootReason;
+    autoRebootCount = prefs.getUInt("arc", 0);
+    bootCount = prefs.getUInt("boots", 0) + 1;
+    prefs.putUInt("boots", bootCount);
+    resetLogPush(bootReasonEx,
                  timeReady() ? dateStamp(nowEpoch()) : 0,
                  (uint16_t)(prefs.getUInt("upm", 0)));
     prefs.putUInt("upm", 0);
@@ -5064,7 +6322,8 @@ void setup() {
   delay(2000);                       // one-off, lets USB serial enumerate
   Serial.println();
   Serial.println("=== SolarPulse v4 ===");
-  Serial.printf("A: boot reason %s%s\n", resetReasonName((uint8_t)bootReason),
+  if (!nvsOk) bootReasonEx = (uint8_t)bootReason;
+  Serial.printf("A: boot reason %s%s\n", resetReasonName(bootReasonEx),
                 sysFault ? "  <-- FAULT RESET" : "");
   if (bootReason == ESP_RST_BROWNOUT)
     Serial.println("A: *** BROWNOUT *** the 3.3 V rail collapsed. This is a HARDWARE "
@@ -5083,6 +6342,8 @@ void setup() {
 
   dataMux = xSemaphoreCreateMutex();
   fsLock  = xSemaphoreCreateMutex();
+  liveLock = xSemaphoreCreateMutex();
+  qLock    = xSemaphoreCreateMutex();
 
   pvHistLoad();                        // measured PV history from NVS
   wxLoad();                            // cached forecast, if any
@@ -5095,10 +6356,17 @@ void setup() {
   } else {
     fsOk = true;
     if (!LittleFS.exists(HISTORY_DIR)) LittleFS.mkdir(HISTORY_DIR);
-    loadPos();
-    countQueue();
-    Serial.printf("D: LittleFS ok, %u samples queued from offset %lu\n",
-                  bufferedLines, (unsigned long)queuePos);
+    // Patch 7: the queue store adopts the legacy /queue.jsonl and its
+    // offset (/queue.pos, or NVS "qp" as the old firmware's fallback),
+    // recovers any interrupted step from its journal and the sequence
+    // floor from the head file, the newest record and NVS "qseq".
+    qstore.begin(nvsOk ? prefs.getUInt("qseq", 0) : 0, nvsOk ? prefs.getUInt("qp", 0) : 0);
+    qstore.setBadCount(nvsOk ? prefs.getUInt("qbad", 0) : 0);
+    queuePublish();
+    Serial.printf("D: LittleFS ok, %lu samples queued in %d segment(s)%s, next seq %lu, %lu quarantined, truncate %s\n",
+                  (unsigned long)qstore.queued(), qstore.segments(),
+                  qstore.legacyPresent() ? " + legacy file" : "", (unsigned long)qstore.nextSeq(),
+                  (unsigned long)qstore.badCount(), qstore.truncateSupported() ? "ok" : "unsupported");
   }
 
   {
@@ -5109,10 +6377,11 @@ void setup() {
     travelMode = travelSwitchClosed();
     Serial.printf("E: travel switch GPIO %d reads %s\n",
                   TRAVEL_SWITCH_PIN, travelMode ? "CLOSED (travel mode)" : "open (normal)");
+    houseLoad(nvsOk);      // Patch 8: web override + session survive a restart
   }
 
   NimBLEDevice::init("");                       // BLE before WiFi
-  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+  NimBLEDevice::setPowerLevel(ESP_PWR_LVL_P9);
   Serial.println("F: NimBLE init ok");
 
   // WiFi and BLE share one 2.4 GHz radio, time-sliced by the
@@ -5123,19 +6392,32 @@ void setup() {
   Serial.println("G: coexistence set to prefer BT");
 #endif
 
-  WiFi.mode(WIFI_STA);
-  // Do NOT disable modem sleep. Holding the radio continuously
-  // starves BLE and the BMS stops delivering frames.
-  WiFi.setSleep(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.println("H: WiFi started");
-
   // Watchdog last, so a slow boot cannot trip it.
-  esp_task_wdt_init(WDT_TIMEOUT_S, true);
-  esp_task_wdt_add(NULL);                       // this is loopTask
+  esp_task_wdt_config_t wdtConfig = {};
+  wdtConfig.timeout_ms = WDT_TIMEOUT_S * 1000UL;
+#if CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0
+  wdtConfig.idle_core_mask |= 1U << 0;
+#endif
+#if CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1
+  wdtConfig.idle_core_mask |= 1U << 1;
+#endif
+  wdtConfig.trigger_panic = true;
+  esp_err_t wdtResult = esp_task_wdt_init(&wdtConfig);
+  if (wdtResult == ESP_ERR_INVALID_STATE) {
+    wdtResult = esp_task_wdt_reconfigure(&wdtConfig);
+  }
+  if (wdtResult != ESP_OK) {
+    Serial.printf("[wdt] configuration failed: %s\n", esp_err_to_name(wdtResult));
+  }
+  if (esp_task_wdt_status(NULL) != ESP_OK) {
+    wdtResult = esp_task_wdt_add(NULL);         // this is loopTask
+    if (wdtResult != ESP_OK) {
+      Serial.printf("[wdt] loopTask registration failed: %s\n", esp_err_to_name(wdtResult));
+    }
+  }
 
   xTaskCreatePinnedToCore(bleTask, "ble", 4096, nullptr, 3, &hBle, 1);
-  xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 1, &hNet, 1);
+  xTaskCreatePinnedToCore(netTask, "net", NET_TASK_STACK, nullptr, 1, &hNet, 1);
 
   // Display last: it is optional and must never delay the safety
   // hardware above. A missing panel just leaves oledOk false.
@@ -5144,6 +6426,99 @@ void setup() {
   Serial.printf("I: setup complete, heap %lu\n", (unsigned long)ESP.getFreeHeap());
 }
 
+// ---- Patch 7: loopTask ticks -----------------------------------------
+
+// Build the /api/live snapshot once a second. A reader holding the lock
+// only makes this pass skip; it never waits.
+static void liveSnapshotTick(uint32_t now) {
+  static uint32_t last = 0;
+  static bool overflowSaid = false;
+  if (liveLen > 0 && now - last < LIVE_SNAPSHOT_MS) return;
+  if (!liveLock || xSemaphoreTake(liveLock, 0) != pdTRUE) return;
+  last = now;
+  const int n = buildLiveJson(liveBuf, sizeof(liveBuf));
+  if (n > 0 && n < (int)sizeof(liveBuf)) {
+    liveLen = n;
+  } else {
+    liveLen = 0;
+    if (!overflowSaid) {
+      overflowSaid = true;
+      Serial.printf("[live] snapshot needs %d bytes but LIVE_JSON_CAP is %u - /live not pushed\n",
+                    n, (unsigned)sizeof(liveBuf));
+    }
+  }
+  xSemaphoreGive(liveLock);
+}
+
+// Persist the queue's sequence floor at most every QUEUE_SEQ_NVS_MS.
+// The head file and the newest record also carry it; NVS is the third
+// copy, for a flash that lost both.
+static void seqPersistTick(uint32_t now) {
+  static uint32_t last = 0, saved = 0;
+  if (!fsOk || now - last < QUEUE_SEQ_NVS_MS) return;
+  last = now;
+  const uint32_t s = qstore.nextSeq();      // only loopTask appends, so no lock needed to read it
+  if (s != saved) { prefs.putUInt("qseq", s); saved = s; }
+}
+
+// The only caller of esp_restart(). netTask raises rebootReqNet (Wi-Fi
+// ladder step 3, or the heap guard); this decides, through the gate in
+// RebootGate.h, on the task that owns every relay, so nothing can move
+// between the check and the restart. Re-evaluated once a minute while a
+// request stands; netTask keeps repairing meanwhile.
+static void rebootGateTick(uint32_t now) {
+  static uint32_t lastCheck = 0;
+  static bool checked = false;
+  const bool reqHeap = rebootReqHeap.load();
+  const bool req = reqHeap || rebootReqNet.load();
+  if (!req) { checked = false; rebootBlock[0] = 0; return; }
+  if (checked && now - lastCheck < 60000UL) return;
+  checked = true;
+  lastCheck = now;
+
+  sp::GateInputs in;
+  in.onPack = srcActual == SRC_SOLAR;
+  const bool cebEnergised = CEB_RELAY_ENERGISE_TO_CONNECT ? (srcActual == SRC_UTILITY)
+                                                          : (srcActual != SRC_UTILITY);
+  in.cebCoilOff = !cebEnergised;
+  in.changeover = inChangeover;
+  const bool loadEnergised = LOAD_RELAY_ENERGISE_TO_CUT ? !lightOn : lightOn;
+  in.loadCoilOff = RELAY_LOAD_PIN < 0 || !loadEnergised;
+  in.soundActive = melody != nullptr || buzzMode != BUZZ_SILENT || fullCelebrating;
+  in.alarmLatched = emergAlarm || nightAlarm.load();
+  in.clockTrusted = timeReady();
+  in.nowEpoch = (int64_t)nowEpoch();
+  sp::RebootHistory hist;
+  if (prefs.getBytesLength("arh") == sizeof(hist)) prefs.getBytes("arh", &hist, sizeof(hist));
+  sp::GatePolicy pol;
+  pol.minGapS = AUTO_REBOOT_MIN_GAP_S;
+  pol.maxPerDay = AUTO_REBOOT_MAX_PER_DAY;
+  const sp::GateVerdict v = sp::rebootGate(in, hist, pol);
+  const uint8_t why = reqHeap ? RESET_HEAP_GUARD : RESET_NET_RECOVERY;
+
+  if (v != sp::GateVerdict::Open) {
+    snprintf(rebootBlock, sizeof(rebootBlock), "%s", sp::gateVerdictName(v));
+    Serial.printf("[reboot] %s deferred: %s - repair continues, next check in 60 s\n",
+                  resetReasonName(why), rebootBlock);
+    netLogPush(EV_REBOOT_DEFER, (int16_t)v, why);
+    return;
+  }
+  // Gate open. Persist what a restart would otherwise lose.
+  if (!fsTryLock(LOOP_FS_WAIT_MS)) { checked = false; return; }   // next pass
+  qstore.flush();
+  FS_UNLOCK();
+  saveCounters();
+  prefs.putUInt("qseq", qstore.nextSeq());
+  prefs.putUChar("rbr", why);
+  sp::rebootRecord(hist, timeReady() ? in.nowEpoch : 0);
+  prefs.putBytes("arh", &hist, sizeof(hist));
+  prefs.putUInt("arc", ++autoRebootCount);
+  netLogPush(EV_REBOOT_GO, why, 0);
+  Serial.printf("[reboot] %s: gate open (on Pack, CEB and load coils de-energised, quiet) - restarting now\n",
+                resetReasonName(why));
+  Serial.flush();
+  esp_restart();
+}
 // The control loop. Deterministic, non-blocking, and independent
 // of both the network and the BMS link: relays and the buzzer keep
 // doing the right thing even with everything else down.
@@ -5153,41 +6528,44 @@ void loop() {
 
   esp_task_wdt_reset();
   diagTick(now);
-  webServerTask();
-
-  // Melody stepping runs on EVERY pass: its shortest note is 70 ms,
-  // and quantising to the 250 ms control tick would wreck the rhythm.
-  buzzerTick();
-  oledTick();               // rate-limited inside; no-op if absent
 
   if (now - tCtl >= CONTROL_TICK_MS) {
     tCtl = now;
     BmsData b = bmsGet();
     integrateEnergy(b);     // also updates the PV/load low-pass filters
     socUpdate(b, now);      // validates SoC BEFORE anything acts on it
+    fullBatteryUpdate(b);
     etaUpdate(now);         // display-only rolling mean, no vote in anything
     solarDayUpdate(now);    // 8q: poor/normal day, input to the CEB hold only
-    protectionUpdate();     // sets loadCut / buzzMode from SoC
-    travelTask();           // the ONLY writer of RELAY_LOAD_PIN
+    protectionUpdate(b);    // use the same frame as the SoC validator
+    travelTask(false);      // the ONLY writer of RELAY_LOAD_PIN
     relayTask();
     utilityAccounting();
     lightsAccounting();     // lights runtime today, display only
     travelAccounting();     // travel-mode runtime today, display only
   }
 
+  // Step the melody on every pass, after applying protection policy.
+  buzzerTick();
+  oledTick();               // rate-limited inside; no-op if absent
+
   if (now - tLog  >= OFFLINE_LOG_MS) { tLog  = now; logSample(); }
-  if (now - tRoll >= 10000)          { tRoll = now; rolloverCheck(); }
-  if (now - tNvs  >= NVS_SAVE_MS)    { tNvs  = now; saveCounters(); }
+  else logFlush();          // a sample still waiting for the flash lock
+  if (rollRetry || now - tRoll >= 10000) { tRoll = now; rolloverCheck(); }
+  if (now - tNvs  >= COUNTER_SAVE_MS) { tNvs = now; saveCountersChanged(); }
+  seqPersistTick(now);
+  liveSnapshotTick(now);    // /api/live and pushLive() copy this
+  rebootGateTick(now);      // the only path to esp_restart()
 
   if (now - tStat >= 10000) {
     tStat = now;
     BmsData b = bmsGet();
     Serial.printf("[stat] ble=%s(%lu) wifi=%s soc=%d%%(raw %u) %.2fV %.2fA pv=%.0fW src=%s%s%s q=%u heap=%lu\n",
                   bleStateName(bleState), (unsigned long)bleReconnects,
-                  WiFi.status() == WL_CONNECTED ? "up" : "down",
+                  wifiLinkName(wifiLinkState.load()),
                   socStableVal, b.soc, b.packV, b.packI, pvFilt, srcName(srcActual),
                   travelMode ? " travel" : "", loadCut ? " LOAD-SHED" : "",
-                  bufferedLines, (unsigned long)ESP.getFreeHeap());
+                  (unsigned)queueStatGet().queued, (unsigned long)ESP.getFreeHeap());
   }
 
   vTaskDelay(pdMS_TO_TICKS(20));
